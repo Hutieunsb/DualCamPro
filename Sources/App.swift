@@ -125,6 +125,7 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
                 if audio, let mic = AVCaptureDevice.default(for: .audio), let i = try? AVCaptureDeviceInput(device: mic), self.session.canAddInput(i) { self.session.addInput(i) }
                 self.session.commitConfiguration()
                 self.changeLens(0.5)
+                self.setZoom(2)
                 self.session.startRunning()
             }
         }
@@ -150,9 +151,10 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
             let target = value >= 3 ? 3.0 : 0.5
             if target != lens { self.changeLens(target); lens = self.rearLens }
         }
-        self.setZoom(value/lens)
+        self.applyZoom(value/lens)
     } }
-    func setZoom(_ value: Double) { queue.async { guard let d = self.input?.device else { return }; do { try d.lockForConfiguration(); let z = min(max(CGFloat(value), 1), min(d.maxAvailableVideoZoomFactor, 8)); d.videoZoomFactor = z; d.unlockForConfiguration(); DispatchQueue.main.async { self.zoom = Double(z) } } catch { self.report(error.localizedDescription) } } }
+    func setZoom(_ value:Double) { queue.async { self.applyZoom(value) } }
+    private func applyZoom(_ value:Double) { guard let d = input?.device else { return }; do { try d.lockForConfiguration(); let z = min(max(CGFloat(value),1),min(d.maxAvailableVideoZoomFactor,8)); d.videoZoomFactor = z; d.unlockForConfiguration(); DispatchQueue.main.async { self.zoom = Double(z) } } catch { report(error.localizedDescription) } }
     func focus(_ point: CGPoint) { queue.async { guard let d = self.input?.device else { return }; do { try d.lockForConfiguration(); defer { d.unlockForConfiguration() }; DispatchQueue.main.async { self.locked = false }; if d.isFocusPointOfInterestSupported && d.isFocusModeSupported(.autoFocus) { d.focusPointOfInterest = point; d.focusMode = .autoFocus }; if d.isExposurePointOfInterestSupported && d.isExposureModeSupported(.continuousAutoExposure) { d.exposurePointOfInterest = point; d.exposureMode = .continuousAutoExposure } } catch { self.report(error.localizedDescription) } } }
     func burst() { for i in 0..<5 { queue.asyncAfter(deadline:.now()+Double(i)*0.65) { self.capture() } } }
     func capture() { queue.async { guard self.input != nil, self.photo.connection(with: .video)?.isActive == true else { return }; if self.collecting { guard !self.panoBusy, self.panoFrames.count < 12 else { return }; self.panoBusy = true }; let prefs = UserDefaults.standard; let heic = prefs.string(forKey: "format") == "HEIC"; let codec: AVVideoCodecType = heic && self.photo.availablePhotoCodecTypes.contains(.hevc) ? .hevc : .jpeg; let raw = prefs.string(forKey:"format") == "RAW" && !self.collecting && !self.movie.isRecording; let s: AVCapturePhotoSettings; if raw, let pixel = self.photo.availableRawPhotoPixelFormatTypes.first { s = AVCapturePhotoSettings(rawPixelFormatType:pixel) } else { if raw { self.report("RAW không hỗ trợ, lưu JPEG") }; s = AVCapturePhotoSettings(format:[AVVideoCodecKey:codec]) }; let q: AVCapturePhotoOutput.QualityPrioritization = prefs.string(forKey: "quality") == "Nhanh" ? .speed : .quality; s.photoQualityPrioritization = q.rawValue <= self.photo.maxPhotoQualityPrioritization.rawValue ? q : self.photo.maxPhotoQualityPrioritization; self.photo.capturePhoto(with: s, delegate: self) } }
@@ -329,7 +331,7 @@ struct CameraView: View {
         }
         Section("Giao diện") { Toggle("Lưới bố cục", isOn: $grid); Toggle("Làm tối ngoài khung ảnh",isOn:$dimOutside); Toggle("Tự chuyển ống kính",isOn:$autoLens); Toggle("Cân bằng đường chân trời",isOn:$level) }
     }.navigationTitle("Cài đặt").toolbar { ToolbarItem(placement: .confirmationAction) { Button("Xong") { settings = false } } } } }
-    @State var base = 0.5
+    @State var base = 1.0
     @AppStorage("dimOutside") var dimOutside = true
     @AppStorage("stabilize") var stabilize = true
     @AppStorage("codec") var codec = "HEVC"
@@ -373,14 +375,10 @@ struct CameraView: View {
             }.frame(width:300,height:90).background(.black.opacity(0.6),in:RoundedRectangle(cornerRadius:24)).allowsHitTesting(false)
         }
         HStack { ForEach([0.5,3.0],id:\.self) { lens in
-            Button { camera.select(lens); base = lens; if video { camera.configureVideo(resolution,slow ? 120 : fps) } } label: {
-                Text(camera.lens == lens ? String(format:"%.1fx",camera.lens*camera.zoom) : String(format:"%gx",lens)).padding(12).background(.black.opacity(0.6),in:Circle()).foregroundStyle(camera.lens == lens ? .yellow : .white)
-            }.disabled(camera.recording || camera.panoActive)
-            .highPriorityGesture(LongPressGesture(minimumDuration:0.25).sequenced(before:DragGesture(minimumDistance:0)).onChanged { value in
-                switch value { case .first(true): wheelStart = camera.lens*camera.zoom; zoomWheel = true
-                case .second(true,let drag): if let drag { camera.absoluteZoom(max(0.5,min(24,wheelStart*exp(Double(drag.translation.width)/100)))) }
-                default: break }
-            }.onEnded { _ in zoomWheel = false; base = camera.lens*camera.zoom })
+            Text(camera.lens == lens ? String(format:"%.1fx",camera.lens*camera.zoom) : String(format:"%gx",lens))
+                .padding(12).background(.black.opacity(0.6),in:Circle()).foregroundStyle(camera.lens == lens ? .yellow : .white)
+                .overlay { ZoomTouch(onTap:{ camera.select(lens); base = lens; if video { camera.configureVideo(resolution,slow ? 120 : fps) } },onStart:{ wheelStart = camera.lens*camera.zoom; zoomWheel = true },onMove:{ dx in camera.absoluteZoom(max(0.5,min(24,wheelStart*exp(Double(dx)/150)))) },onEnd:{ zoomWheel = false; base = camera.lens*camera.zoom }) }
+                .allowsHitTesting(!camera.recording && !camera.panoActive)
         } }
         ScrollView(.horizontal,showsIndicators:false) { HStack(spacing:20) {
             Button("TIME-LAPSE") { video = true; pano = false; slow = false; lapse = true; camera.configureVideo(resolution,30) }.foregroundStyle(lapse ? .yellow : .white)
@@ -414,4 +412,32 @@ struct GalleryMovie: Transferable {
             return GalleryMovie(url:url)
         }
     }
+}
+
+struct ZoomTouch: UIViewRepresentable {
+    var onTap: () -> Void
+    var onStart: () -> Void
+    var onMove: (CGFloat) -> Void
+    var onEnd: () -> Void
+    final class Surface: UIView {
+        var parent: ZoomTouch?
+        var origin: CGPoint = .zero
+        var held = false
+        var pending: DispatchWorkItem?
+        override func touchesBegan(_ touches:Set<UITouch>,with event:UIEvent?) {
+            guard let t = touches.first else { return }
+            origin = t.location(in:window); held = false
+            let work = DispatchWorkItem { [weak self] in guard let self else { return }; self.held = true; self.parent?.onStart() }
+            pending = work; DispatchQueue.main.asyncAfter(deadline:.now()+0.22,execute:work)
+        }
+        override func touchesMoved(_ touches:Set<UITouch>,with event:UIEvent?) {
+            guard let t = touches.first else { return }; let dx = t.location(in:window).x-origin.x
+            if !held && abs(dx)>8 { pending?.cancel(); held = true; parent?.onStart() }
+            if held { parent?.onMove(dx) }
+        }
+        override func touchesEnded(_ touches:Set<UITouch>,with event:UIEvent?) { pending?.cancel(); if held { parent?.onEnd() } else { parent?.onTap() }; held = false }
+        override func touchesCancelled(_ touches:Set<UITouch>,with event:UIEvent?) { pending?.cancel(); parent?.onEnd(); held = false }
+    }
+    func makeUIView(context:Context) -> Surface { let v = Surface(); v.backgroundColor = .clear; v.parent = self; return v }
+    func updateUIView(_ v:Surface,context:Context) { v.parent = self }
 }

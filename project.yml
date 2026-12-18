@@ -1,0 +1,19 @@
+name: DualCamPro
+options:
+  deploymentTarget:
+    iOS: '17.0'
+targets:
+  DualCamPro:
+    type: application
+    platform: iOS
+    sources: [Sources]
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.dualcam.pro
+        GENERATE_INFOPLIST_FILE: YES
+        INFOPLIST_KEY_NSCameraUsageDescription: Camera access for photos and videos
+        INFOPLIST_KEY_NSMicrophoneUsageDescription: Audio recording
+        INFOPLIST_KEY_NSPhotoLibraryAddUsageDescription: Save photos and videos
+        INFOPLIST_KEY_UILaunchScreen_Generation: YES
+        TARGETED_DEVICE_FAMILY: 1
+        SWIFT_VERSION: 5.0

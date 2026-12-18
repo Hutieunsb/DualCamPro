@@ -142,10 +142,21 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
         DispatchQueue.main.async { self.front = value == 1.0; self.lens = value; self.zoom = 1; self.maximum = maxZoom; self.ready = true; self.locked = false; self.torch = false; self.exposure = 0 }
     }
     func select(_ value: Double) { queue.async { self.changeLens(value) } }
+    func absoluteZoom(_ value: Double) { queue.async {
+        guard let current = self.input?.device else { return }
+        let auto = UserDefaults.standard.object(forKey:"autoLens") == nil || UserDefaults.standard.bool(forKey:"autoLens")
+        var lens = current.position == .front ? 1.0 : self.rearLens
+        if auto && current.position == .back && !self.movie.isRecording && !self.collecting {
+            let target = value >= 3 ? 3.0 : 0.5
+            if target != lens { self.changeLens(target); lens = self.rearLens }
+        }
+        self.setZoom(value/lens)
+    } }
     func setZoom(_ value: Double) { queue.async { guard let d = self.input?.device else { return }; do { try d.lockForConfiguration(); let z = min(max(CGFloat(value), 1), min(d.maxAvailableVideoZoomFactor, 8)); d.videoZoomFactor = z; d.unlockForConfiguration(); DispatchQueue.main.async { self.zoom = Double(z) } } catch { self.report(error.localizedDescription) } } }
-    func focus(_ point: CGPoint) { queue.async { guard let d = self.input?.device else { return }; do { try d.lockForConfiguration(); defer { d.unlockForConfiguration() }; if d.isFocusPointOfInterestSupported && d.isFocusModeSupported(.autoFocus) { d.focusPointOfInterest = point; d.focusMode = .autoFocus }; if d.isExposurePointOfInterestSupported && d.isExposureModeSupported(.continuousAutoExposure) { d.exposurePointOfInterest = point; d.exposureMode = .continuousAutoExposure } } catch { self.report(error.localizedDescription) } } }
+    func focus(_ point: CGPoint) { queue.async { guard let d = self.input?.device else { return }; do { try d.lockForConfiguration(); defer { d.unlockForConfiguration() }; DispatchQueue.main.async { self.locked = false }; if d.isFocusPointOfInterestSupported && d.isFocusModeSupported(.autoFocus) { d.focusPointOfInterest = point; d.focusMode = .autoFocus }; if d.isExposurePointOfInterestSupported && d.isExposureModeSupported(.continuousAutoExposure) { d.exposurePointOfInterest = point; d.exposureMode = .continuousAutoExposure } } catch { self.report(error.localizedDescription) } } }
     func burst() { for i in 0..<5 { queue.asyncAfter(deadline:.now()+Double(i)*0.65) { self.capture() } } }
     func capture() { queue.async { guard self.input != nil, self.photo.connection(with: .video)?.isActive == true else { return }; if self.collecting { guard !self.panoBusy, self.panoFrames.count < 12 else { return }; self.panoBusy = true }; let prefs = UserDefaults.standard; let heic = prefs.string(forKey: "format") == "HEIC"; let codec: AVVideoCodecType = heic && self.photo.availablePhotoCodecTypes.contains(.hevc) ? .hevc : .jpeg; let raw = prefs.string(forKey:"format") == "RAW" && !self.collecting && !self.movie.isRecording; let s: AVCapturePhotoSettings; if raw, let pixel = self.photo.availableRawPhotoPixelFormatTypes.first { s = AVCapturePhotoSettings(rawPixelFormatType:pixel) } else { if raw { self.report("RAW không hỗ trợ, lưu JPEG") }; s = AVCapturePhotoSettings(format:[AVVideoCodecKey:codec]) }; let q: AVCapturePhotoOutput.QualityPrioritization = prefs.string(forKey: "quality") == "Nhanh" ? .speed : .quality; s.photoQualityPrioritization = q.rawValue <= self.photo.maxPhotoQualityPrioritization.rawValue ? q : self.photo.maxPhotoQualityPrioritization; self.photo.capturePhoto(with: s, delegate: self) } }
+    var playbackRate = 1.0
     func video() { queue.async { if self.movie.isRecording { self.movie.stopRecording(); return }; guard self.input != nil, self.movie.connection(with: .video)?.isActive == true else { return }; let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".mov"); if let connection = self.movie.connection(with:.video) { if connection.isVideoStabilizationSupported { connection.preferredVideoStabilizationMode = UserDefaults.standard.object(forKey:"stabilize") == nil || UserDefaults.standard.bool(forKey:"stabilize") ? .auto : .off }; let codec: AVVideoCodecType = UserDefaults.standard.string(forKey:"codec") == "H.264" ? .h264 : .hevc; if self.movie.availableVideoCodecTypes.contains(codec) { self.movie.setOutputSettings([AVVideoCodecKey:codec],for:connection) } }; self.movie.startRecording(to: url, recordingDelegate: self); DispatchQueue.main.async { self.recording = true } } }
     func photoOutput(_ output: AVCapturePhotoOutput, didFinishProcessingPhoto p: AVCapturePhoto, error: Error?) { guard let original = p.fileDataRepresentation(), error == nil else { queue.async { self.panoBusy = false }; report(error?.localizedDescription ?? "Lỗi ảnh"); return }; if collecting {
         if let image = UIImage(data:original) { let scale = min(1,1600/max(image.size.width,image.size.height)); let size = CGSize(width:image.size.width*scale,height:image.size.height*scale); let fmt = UIGraphicsImageRendererFormat(); fmt.scale = 1; let normalized = UIGraphicsImageRenderer(size:size,format:fmt).image { _ in image.draw(in:CGRect(origin:.zero,size:size)) }; queue.async { self.panoFrames.append(normalized); self.panoBusy = false; let count = self.panoFrames.count; DispatchQueue.main.async { self.panoCount = count } } } else { queue.async { self.panoBusy = false } }; return
@@ -178,8 +189,33 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
 }
 struct Preview: UIViewRepresentable {
     let camera: Camera
-    class Surface: UIView { override class var layerClass: AnyClass { AVCaptureVideoPreviewLayer.self }; var preview: AVCaptureVideoPreviewLayer { layer as! AVCaptureVideoPreviewLayer }; var camera: Camera?; @objc func tap(_ g: UITapGestureRecognizer) { camera?.focus(preview.captureDevicePointConverted(fromLayerPoint: g.location(in: self))) } }
-    func makeUIView(context: Context) -> Surface { let v = Surface(); v.camera = camera; v.preview.session = camera.session; v.preview.videoGravity = .resizeAspectFill; v.addGestureRecognizer(UITapGestureRecognizer(target: v, action: #selector(Surface.tap(_:)))); return v }
+    class Surface: UIView {
+        override class var layerClass: AnyClass { AVCaptureVideoPreviewLayer.self }
+        var preview: AVCaptureVideoPreviewLayer { layer as! AVCaptureVideoPreviewLayer }
+        var camera: Camera?
+        let target = UIView()
+        let sun = UILabel()
+        var initialEV = 0.0
+        var token = 0
+        func mark(_ point:CGPoint) {
+            target.frame = CGRect(x:point.x-32,y:point.y-32,width:64,height:64)
+            target.layer.borderColor = UIColor.systemYellow.cgColor; target.layer.borderWidth = 1.5
+            target.isUserInteractionEnabled = false; target.isHidden = false
+            sun.frame = CGRect(x:min(bounds.width-30,point.x+36),y:point.y-20,width:30,height:40)
+            sun.text = "☀"; sun.textColor = .systemYellow; sun.textAlignment = .center; sun.isHidden = false
+            token += 1; let t = token
+            DispatchQueue.main.asyncAfter(deadline:.now()+4) { [weak self] in guard let self, self.token == t, self.camera?.locked != true else { return }; self.target.isHidden = true; self.sun.isHidden = true }
+        }
+        @objc func tap(_ g:UITapGestureRecognizer) { let p = g.location(in:self); camera?.focus(preview.captureDevicePointConverted(fromLayerPoint:p)); mark(p) }
+        @objc func hold(_ g:UILongPressGestureRecognizer) { if g.state == .began { let p = g.location(in:self); camera?.focus(preview.captureDevicePointConverted(fromLayerPoint:p)); mark(p); DispatchQueue.main.asyncAfter(deadline:.now()+0.35) { [weak self] in self?.camera?.toggleLock() } } }
+        @objc func light(_ g:UIPanGestureRecognizer) { if g.state == .began { initialEV = camera?.exposure ?? 0 }; camera?.setExposure(initialEV-Double(g.translation(in:self).y)/70) }
+    }
+    func makeUIView(context: Context) -> Surface {
+        let v = Surface(); v.camera = camera; v.preview.session = camera.session; v.preview.videoGravity = .resizeAspectFill
+        v.addSubview(v.target); v.addSubview(v.sun); v.target.isHidden = true; v.sun.isHidden = true
+        v.sun.isUserInteractionEnabled = true; v.sun.addGestureRecognizer(UIPanGestureRecognizer(target:v,action:#selector(Surface.light(_:))))
+        let tap = UITapGestureRecognizer(target:v,action:#selector(Surface.tap(_:))); let hold = UILongPressGestureRecognizer(target:v,action:#selector(Surface.hold(_:))); tap.require(toFail:hold); v.addGestureRecognizer(tap); v.addGestureRecognizer(hold); return v
+    }
     func updateUIView(_ v: Surface, context: Context) {}
 }
 struct CameraView: View {
@@ -236,7 +272,7 @@ struct CameraView: View {
     @State var showPhoto = false
     let clock = Timer.publish(every: 1, on: .main, in: .common).autoconnect()
     func shutter() {
-        if pano { if !camera.panoActive { camera.beginPano() } else { camera.capture() }; return }; if video { camera.video(); return }
+        if pano { if !camera.panoActive { camera.beginPano() } else { camera.capture() }; return }; if video { camera.playbackRate = slow ? 0.25 : lapse ? Double(lapseRate) : 1; camera.video(); return }
         guard countdown == 0 else { return }
         if timer == 0 { if burstMode { camera.burst() } else { camera.capture() }; return }
         countdown = timer
@@ -261,9 +297,9 @@ struct CameraView: View {
             Button("Áp dụng video") { camera.configureVideo(resolution, fps) }
             Text("Đang áp dụng: \(camera.resolution) / \(camera.fps) fps").font(.caption)
         }
-        Section("Giao diện") { Toggle("Lưới bố cục", isOn: $grid); Toggle("Làm tối ngoài khung ảnh",isOn:$dimOutside); Toggle("Cân bằng đường chân trời",isOn:$level) }
+        Section("Giao diện") { Toggle("Lưới bố cục", isOn: $grid); Toggle("Làm tối ngoài khung ảnh",isOn:$dimOutside); Toggle("Tự chuyển ống kính",isOn:$autoLens); Toggle("Cân bằng đường chân trời",isOn:$level) }
     }.navigationTitle("Cài đặt").toolbar { ToolbarItem(placement: .confirmationAction) { Button("Xong") { settings = false } } } } }
-    @State var base = 1.0
+    @State var base = 0.5
     @AppStorage("dimOutside") var dimOutside = true
     @AppStorage("stabilize") var stabilize = true
     @AppStorage("codec") var codec = "HEVC"
@@ -273,6 +309,11 @@ struct CameraView: View {
     @AppStorage("enhance") var enhance = false
     @AppStorage("burst") var burstMode = false
     @State var slow = false
+    @State var lapse = false
+    @State var zoomWheel = false
+    @State var wheelStart = 0.5
+    @AppStorage("autoLens") var autoLens = true
+    @AppStorage("lapseRate") var lapseRate = 30
     var frameAspect: CGFloat { video ? 9.0/16 : (pano ? 3.0/4 : (ratio == "1:1" ? 1 : ratio == "16:9" ? 9.0/16 : 3.0/4)) }
     var viewfinder: some View { GeometryReader { g in
         let w = min(g.size.width,g.size.height*frameAspect)
@@ -282,7 +323,7 @@ struct CameraView: View {
         let previewWidth = max(w,h*sensorAspect)
         let previewHeight = previewWidth/sensorAspect
         ZStack {
-            Preview(camera:camera).frame(width:previewWidth,height:previewHeight).gesture(MagnificationGesture().onChanged { camera.setZoom(base*Double($0)) }.onEnded { _ in base = camera.zoom })
+            Preview(camera:camera).frame(width:previewWidth,height:previewHeight).gesture(MagnificationGesture().onChanged { camera.absoluteZoom(base*Double($0)) }.onEnded { _ in base = camera.lens * camera.zoom })
             Path { p in p.addRect(CGRect(origin:.zero,size:g.size)); p.addRect(rect) }.fill(Color.black.opacity(dimOutside ? 0.72 : 1),style:FillStyle(eoFill:true)).allowsHitTesting(false)
             Rectangle().stroke(.white.opacity(0.4),lineWidth:1).frame(width:w,height:h).allowsHitTesting(false)
             if grid { Path { p in for i in 1...2 { let x = rect.minX+w*CGFloat(i)/3; let y = rect.minY+h*CGFloat(i)/3; p.move(to:CGPoint(x:x,y:rect.minY)); p.addLine(to:CGPoint(x:x,y:rect.maxY)); p.move(to:CGPoint(x:rect.minX,y:y)); p.addLine(to:CGPoint(x:rect.maxX,y:y)) } }.stroke(.white.opacity(0.4),lineWidth:1).allowsHitTesting(false) }
@@ -294,12 +335,33 @@ struct CameraView: View {
         HStack { Button { camera.toggleTorch() } label: { Image(systemName: camera.torch ? "bolt.fill" : "bolt.slash") }; Spacer(); Text(camera.recording ? String(format:"%02d:%02d",elapsed/60,elapsed%60) : "DualCam Pro").bold(); Spacer(); Button { settings = true } label: { Image(systemName: "gearshape") }.disabled(camera.recording) }.padding(.horizontal)
         Spacer(minLength: 0)
         if !video && !pano { Button { ratio = ratio == "4:3" ? "16:9" : ratio == "16:9" ? "1:1" : "4:3" } label: { Text(ratio).font(.caption.bold()).padding(8).background(.black.opacity(0.55),in:Capsule()) }.disabled(countdown > 0) }
-        HStack { ForEach([0.5,3.0], id: \.self) { lens in Button { camera.select(lens); base = 1; if video { camera.configureVideo(resolution, fps) } } label: { Text(lens == 0.5 ? "0.5x" : "3x").padding(12).background(.gray.opacity(0.3), in: Circle()).foregroundStyle(camera.lens == lens ? .yellow : .white) }.disabled(camera.recording || camera.panoActive) } }
-        HStack { Text(String(format:"%.1fx",camera.lens * camera.zoom)); Slider(value: Binding(get:{camera.zoom},set:{camera.setZoom($0); base = $0}), in: 1...max(1.01,camera.maximum)) }.padding(.horizontal)
-        HStack(spacing: 30) { Button("ẢNH") { video = false; pano = false }.foregroundStyle(!video && !pano ? .yellow : .white); Button("VIDEO") { video = true; pano = false; camera.configureVideo(resolution, fps) }.foregroundStyle(video ? .yellow : .white); Button("PANO") { pano = true; video = false }.foregroundStyle(pano ? .yellow : .white); Button("PRO") { pro = true } }.disabled(camera.recording || camera.panoActive)
+        if zoomWheel {
+            ZStack {
+                Path { p in p.addArc(center:CGPoint(x:150,y:155),radius:130,startAngle:.degrees(210),endAngle:.degrees(330),clockwise:false) }.stroke(.white.opacity(0.7),lineWidth:2)
+                ForEach(0..<25) { i in Rectangle().fill(.white.opacity(0.7)).frame(width:1,height:i%4 == 0 ? 13 : 6).offset(y:-60).rotationEffect(.degrees(Double(i-12)*5)) }
+                Text(String(format:"%.1fx",camera.lens*camera.zoom)).font(.title2.bold()).foregroundStyle(.yellow)
+            }.frame(width:300,height:90).background(.black.opacity(0.6),in:RoundedRectangle(cornerRadius:24)).allowsHitTesting(false)
+        }
+        HStack { ForEach([0.5,3.0],id:\.self) { lens in
+            Button { camera.select(lens); base = lens; if video { camera.configureVideo(resolution,slow ? 120 : fps) } } label: {
+                Text(camera.lens == lens ? String(format:"%.1fx",camera.lens*camera.zoom) : String(format:"%gx",lens)).padding(12).background(.black.opacity(0.6),in:Circle()).foregroundStyle(camera.lens == lens ? .yellow : .white)
+            }.disabled(camera.recording || camera.panoActive)
+            .highPriorityGesture(LongPressGesture(minimumDuration:0.25).sequenced(before:DragGesture(minimumDistance:0)).onChanged { value in
+                switch value { case .first(true): wheelStart = camera.lens*camera.zoom; zoomWheel = true
+                case .second(true,let drag): if let drag { camera.absoluteZoom(max(0.5,min(24,wheelStart*exp(Double(drag.translation.width)/100)))) }
+                default: break }
+            }.onEnded { _ in zoomWheel = false; base = camera.lens*camera.zoom })
+        } }
+        ScrollView(.horizontal,showsIndicators:false) { HStack(spacing:20) {
+            Button("TIME-LAPSE") { video = true; pano = false; slow = false; lapse = true; camera.configureVideo(resolution,30) }.foregroundStyle(lapse ? .yellow : .white)
+            Button("SLO-MO") { video = true; pano = false; slow = true; lapse = false; camera.configureVideo("1080p",120) }.foregroundStyle(slow ? .yellow : .white)
+            Button("VIDEO") { video = true; pano = false; slow = false; lapse = false; camera.configureVideo(resolution,fps) }.foregroundStyle(video && !slow && !lapse ? .yellow : .white)
+            Button("ẢNH") { video = false; pano = false; slow = false; lapse = false }.foregroundStyle(!video && !pano ? .yellow : .white)
+            Button("PANO") { pano = true; video = false; slow = false; lapse = false }.foregroundStyle(pano ? .yellow : .white)
+            Button("PRO") { pro = true }
+        }.padding(.horizontal) }.font(.caption.bold()).disabled(camera.recording || camera.panoActive)
         if video && camera.recording { Button { camera.capture() } label: { Label("Chụp ảnh",systemImage:"camera") }.font(.caption) }
         if pano { HStack { Text(camera.panoActive ? "Ảnh: \(camera.panoCount) / 12" : "Bấm chụp để bắt đầu"); if camera.panoActive { Button("Ghép & lưu") { camera.finishPano() } } }.font(.caption) }
-        HStack { Button { camera.toggleLock() } label: { Image(systemName: camera.locked ? "lock.fill" : "lock.open") }; Image(systemName:"sun.max"); Slider(value: Binding(get:{camera.exposure},set:{camera.setExposure($0)}), in: -2...2); Text(String(format:"%+.1f",camera.exposure)).font(.caption) }.padding(.horizontal)
         HStack { Button { showPhoto = true } label: { if let image = camera.thumbnail { Image(uiImage:image).resizable().scaledToFill().frame(width:44,height:44).clipped().cornerRadius(8) } else { Image(systemName:"photo.on.rectangle").frame(width:44,height:44) } }.accessibilityLabel("Xem ảnh nhanh"); Spacer()
         Button { shutter() } label: { ZStack { Circle().stroke(.white,lineWidth:3).frame(width:76,height:76); if camera.recording { RoundedRectangle(cornerRadius:5).fill(.red).frame(width:32,height:32) } else { Circle().fill(video ? .red : .white).frame(width:64,height:64) } } }.disabled(!camera.ready || countdown > 0)
         Spacer(); Button { camera.flip(); base = 1; if video { camera.configureVideo(resolution, fps) } } label: { Image(systemName:"arrow.triangle.2.circlepath.camera").font(.system(size:23)).frame(width:44,height:44).background(.gray.opacity(0.25), in: Circle()) }.disabled(camera.recording || countdown > 0 || camera.panoActive).accessibilityLabel("Chuyển camera trước hoặc sau") }.padding(.horizontal,24)

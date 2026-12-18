@@ -13,6 +13,9 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
     let movie = AVCaptureMovieFileOutput()
     private var input: AVCaptureDeviceInput?
     @Published var lens = 0.5
+    @Published var front = false
+    private var rearLens = 0.5
+    func flip() { queue.async { guard !self.movie.isRecording else { return }; self.changeLens(self.input?.device.position == .front ? self.rearLens : 1.0) } }
     @Published var zoom = 1.0
     @Published var maximum = 1.0
     @Published var recording = false
@@ -55,15 +58,16 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
         }
     } }
     private func changeLens(_ value: Double) {
-        guard !movie.isRecording, let device = AVCaptureDevice.default(value == 0.5 ? .builtInUltraWideCamera : .builtInTelephotoCamera, for: .video, position: .back), let next = try? AVCaptureDeviceInput(device: device) else { report("Không mở được ống kính"); return }
+        guard !movie.isRecording, let device = AVCaptureDevice.default(value == 1.0 ? .builtInWideAngleCamera : (value == 0.5 ? .builtInUltraWideCamera : .builtInTelephotoCamera), for: .video, position: value == 1.0 ? .front : .back), let next = try? AVCaptureDeviceInput(device: device) else { report("Không mở được ống kính"); return }
         session.beginConfiguration()
         let old = input
         if let old { session.removeInput(old) }
         if session.canAddInput(next) { session.addInput(next); input = next } else { if let old, session.canAddInput(old) { session.addInput(old) }; session.commitConfiguration(); report("Không chuyển được camera"); return }
         session.commitConfiguration()
         do { try device.lockForConfiguration(); device.videoZoomFactor = 1; device.unlockForConfiguration() } catch { report(error.localizedDescription) }
+        if value != 1.0 { rearLens = value }
         let maxZoom = Double(min(device.maxAvailableVideoZoomFactor, 8))
-        DispatchQueue.main.async { self.lens = value; self.zoom = 1; self.maximum = maxZoom; self.ready = true; self.locked = false; self.torch = false; self.exposure = 0 }
+        DispatchQueue.main.async { self.front = value == 1.0; self.lens = value; self.zoom = 1; self.maximum = maxZoom; self.ready = true; self.locked = false; self.torch = false; self.exposure = 0 }
     }
     func select(_ value: Double) { queue.async { self.changeLens(value) } }
     func setZoom(_ value: Double) { queue.async { guard let d = self.input?.device else { return }; do { try d.lockForConfiguration(); let z = min(max(CGFloat(value), 1), min(d.maxAvailableVideoZoomFactor, 8)); d.videoZoomFactor = z; d.unlockForConfiguration(); DispatchQueue.main.async { self.zoom = Double(z) } } catch { self.report(error.localizedDescription) } } }
@@ -141,13 +145,13 @@ struct CameraView: View {
     var body: some View { VStack(spacing: 14) {
         HStack { Button { camera.toggleTorch() } label: { Image(systemName: camera.torch ? "bolt.fill" : "bolt.slash") }; Spacer(); Text(camera.recording ? String(format:"%02d:%02d",elapsed/60,elapsed%60) : "DualCam Pro").bold(); Spacer(); Button { settings = true } label: { Image(systemName: "gearshape") }.disabled(camera.recording) }.padding(.horizontal)
         ZStack { Preview(camera: camera).gesture(MagnificationGesture().onChanged { camera.setZoom(base * Double($0)) }.onEnded { _ in base = camera.zoom }); if grid { GeometryReader { g in Path { p in for i in 1...2 { let x = g.size.width * CGFloat(i)/3; let y = g.size.height * CGFloat(i)/3; p.move(to: CGPoint(x:x,y:0)); p.addLine(to: CGPoint(x:x,y:g.size.height)); p.move(to: CGPoint(x:0,y:y)); p.addLine(to: CGPoint(x:g.size.width,y:y)) } }.stroke(.white.opacity(0.4), lineWidth: 1) }.allowsHitTesting(false) } ; if countdown > 0 { Text("\(countdown)").font(.system(size: 80, weight: .bold)) } }.clipped()
-        HStack { ForEach([0.5,3.0], id: \.self) { lens in Button { camera.select(lens); base = 1 } label: { Text(lens == 0.5 ? "0.5x" : "3x").padding(12).background(.gray.opacity(0.3), in: Circle()).foregroundStyle(camera.lens == lens ? .yellow : .white) }.disabled(camera.recording) } }
+        HStack { ForEach([0.5,3.0], id: \.self) { lens in Button { camera.select(lens); base = 1; if video { camera.configureVideo(resolution, fps) } } label: { Text(lens == 0.5 ? "0.5x" : "3x").padding(12).background(.gray.opacity(0.3), in: Circle()).foregroundStyle(camera.lens == lens ? .yellow : .white) }.disabled(camera.recording) } }
         HStack { Text(String(format:"%.1fx",camera.lens * camera.zoom)); Slider(value: Binding(get:{camera.zoom},set:{camera.setZoom($0); base = $0}), in: 1...max(1.01,camera.maximum)) }.padding(.horizontal)
         HStack(spacing: 30) { Button("ẢNH") { video = false }.foregroundStyle(video ? .white : .yellow); Button("VIDEO") { video = true; camera.configureVideo(resolution, fps) }.foregroundStyle(video ? .yellow : .white) }.disabled(camera.recording)
         HStack { Button { camera.toggleLock() } label: { Image(systemName: camera.locked ? "lock.fill" : "lock.open") }; Image(systemName:"sun.max"); Slider(value: Binding(get:{camera.exposure},set:{camera.setExposure($0)}), in: -2...2); Text(String(format:"%+.1f",camera.exposure)).font(.caption) }.padding(.horizontal)
-        HStack { Button { showPhoto = true } label: { if let image = camera.thumbnail { Image(uiImage:image).resizable().scaledToFill().frame(width:44,height:44).clipped().cornerRadius(8) } else { Image(systemName:"photo.on.rectangle").frame(width:44,height:44) } }.disabled(camera.thumbnail == nil); Spacer()
+        HStack { Button { if camera.thumbnail != nil { showPhoto = true } else if let url = URL(string: "photos-redirect://") { UIApplication.shared.open(url) } } label: { if let image = camera.thumbnail { Image(uiImage:image).resizable().scaledToFill().frame(width:44,height:44).clipped().cornerRadius(8) } else { Image(systemName:"photo.on.rectangle").frame(width:44,height:44) } }.accessibilityLabel("Xem ảnh nhanh"); Spacer()
         Button { shutter() } label: { ZStack { Circle().stroke(.white,lineWidth:3).frame(width:76,height:76); if camera.recording { RoundedRectangle(cornerRadius:5).fill(.red).frame(width:32,height:32) } else { Circle().fill(video ? .red : .white).frame(width:64,height:64) } } }.disabled(!camera.ready || countdown > 0)
-        Spacer(); Button { grid.toggle() } label: { Image(systemName:"grid").frame(width:44,height:44) } }.padding(.horizontal,24)
+        Spacer(); Button { camera.flip(); base = 1; if video { camera.configureVideo(resolution, fps) } } label: { Image(systemName:"arrow.triangle.2.circlepath.camera").font(.system(size:23)).frame(width:44,height:44).background(.gray.opacity(0.25), in: Circle()) }.disabled(camera.recording || countdown > 0).accessibilityLabel("Chuyển camera trước hoặc sau") }.padding(.horizontal,24)
         Text(camera.message).font(.caption).frame(height:28)
     }.foregroundStyle(.white).background(.black).preferredColorScheme(.dark).task { camera.start() }.sheet(isPresented:$settings) { settingsView }.sheet(isPresented:$showPhoto) { if let image = camera.thumbnail { Image(uiImage:image).resizable().scaledToFit().padding() } }.onReceive(clock) { _ in if camera.recording { elapsed += 1 } else { elapsed = 0 }; if countdown > 0 { countdown -= 1; if countdown == 0 { camera.capture() } } } }
 }

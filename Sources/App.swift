@@ -185,8 +185,37 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
         CGImageDestinationAddImage(dest, cg, [kCGImageDestinationLossyCompressionQuality: 0.95] as CFDictionary)
         return CGImageDestinationFinalize(dest) ? output as Data : data
     }
-    func fileOutput(_ output: AVCaptureFileOutput, didFinishRecordingTo url: URL, from connections: [AVCaptureConnection], error: Error?) { DispatchQueue.main.async { self.recording = false }; if let error { report(error.localizedDescription); return }; PHPhotoLibrary.requestAuthorization(for: .addOnly) { status in guard status == .authorized || status == .limited else { self.report("Cần quyền lưu video"); return }; PHPhotoLibrary.shared().performChanges({ PHAssetChangeRequest.creationRequestForAssetFromVideo(atFileURL: url) }) { ok, err in if ok { try? FileManager.default.removeItem(at: url) }; self.report(ok ? "Đã lưu video" : (err?.localizedDescription ?? "Lỗi lưu video")) } } }
+    func fileOutput(_ output: AVCaptureFileOutput, didFinishRecordingTo url: URL, from connections: [AVCaptureConnection], error: Error?) {
+        DispatchQueue.main.async { self.recording = false }
+        if let error { report(error.localizedDescription); return }
+        let rate = playbackRate
+        if rate == 1 { saveVideo(url); return }
+        report("Đang xử lý video...")
+        Task {
+            do {
+                let asset = AVURLAsset(url:url)
+                let duration = try await asset.load(.duration)
+                guard let source = try await asset.loadTracks(withMediaType:.video).first else { self.saveVideo(url); return }
+                let composition = AVMutableComposition()
+                guard let track = composition.addMutableTrack(withMediaType:.video,preferredTrackID:kCMPersistentTrackID_Invalid) else { self.saveVideo(url); return }
+                let range = CMTimeRange(start:.zero,duration:duration)
+                try track.insertTimeRange(range,of:source,at:.zero)
+                track.preferredTransform = try await source.load(.preferredTransform)
+                track.scaleTimeRange(range,toDuration:CMTimeMultiplyByFloat64(duration,multiplier:1/rate))
+                guard let exporter = AVAssetExportSession(asset:composition,presetName:AVAssetExportPresetHighestQuality) else { self.saveVideo(url); return }
+                let dest = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString+".mov")
+                exporter.outputURL = dest; exporter.outputFileType = .mov
+                await exporter.export()
+                if exporter.status == .completed { try? FileManager.default.removeItem(at:url); self.saveVideo(dest) } else { self.saveVideo(url) }
+            } catch { self.report(error.localizedDescription); self.saveVideo(url) }
+        }
+    }
+    func saveVideo(_ url:URL) { PHPhotoLibrary.requestAuthorization(for:.addOnly) { status in
+        guard status == .authorized || status == .limited else { self.report("Cần quyền lưu video"); return }
+        PHPhotoLibrary.shared().performChanges({ PHAssetChangeRequest.creationRequestForAssetFromVideo(atFileURL:url) }) { ok,err in if ok { try? FileManager.default.removeItem(at:url) }; self.report(ok ? "Đã lưu video" : (err?.localizedDescription ?? "Lỗi lưu video")) }
+    } }
 }
+
 struct Preview: UIViewRepresentable {
     let camera: Camera
     class Surface: UIView {
@@ -291,6 +320,7 @@ struct CameraView: View {
         }
         Section("Video") {
             Toggle("Chống rung tự động",isOn:$stabilize)
+            Picker("Time-lapse",selection:$lapseRate) { ForEach([5,10,30,60,120],id:\.self) { Text("\($0)x").tag($0) } }
             Picker("Codec",selection:$codec) { Text("HEVC").tag("HEVC"); Text("H.264").tag("H.264") }
             Picker("Độ phân giải", selection: $resolution) { ForEach(["720p","1080p","4K"], id: \.self) { Text($0) } }
             Picker("FPS", selection: $fps) { ForEach([24,30,60,120,240], id: \.self) { Text("\($0)").tag($0) } }

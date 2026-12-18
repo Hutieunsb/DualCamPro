@@ -4,6 +4,10 @@ import Photos
 import ImageIO
 import UniformTypeIdentifiers
 import UIKit
+import PhotosUI
+import AVKit
+import CoreMotion
+import Vision
 
 @main struct DualCamApp: App { var body: some Scene { WindowGroup { CameraView() } } }
 final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, AVCaptureFileOutputRecordingDelegate {
@@ -14,6 +18,71 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
     private var input: AVCaptureDeviceInput?
     @Published var lens = 0.5
     @Published var front = false
+    @Published var iso = 100.0
+    @Published var shutterSeconds = 1.0/60
+    @Published var temperature = 5500.0
+    @Published var panoCount = 0
+    @Published var panoActive = false
+    private var panoFrames: [UIImage] = []
+    private var collecting = false
+    private var panoBusy = false
+    func manualExposure(_ iso: Double, _ seconds: Double) { queue.async {
+        guard let d = self.input?.device, d.isExposureModeSupported(.custom) else { self.report("Không hỗ trợ chỉnh tay phơi sáng"); return }
+        do { try d.lockForConfiguration(); defer { d.unlockForConfiguration() }
+            let i = min(max(Float(iso),d.activeFormat.minISO),d.activeFormat.maxISO)
+            let t = min(max(seconds,CMTimeGetSeconds(d.activeFormat.minExposureDuration)),CMTimeGetSeconds(d.activeFormat.maxExposureDuration))
+            d.setExposureModeCustom(duration: CMTime(seconds:t,preferredTimescale:1000000),iso:i,completionHandler:nil)
+            DispatchQueue.main.async { self.iso = Double(i); self.shutterSeconds = t }
+        } catch { self.report(error.localizedDescription) }
+    } }
+    func whiteBalance(_ kelvin: Double) { queue.async {
+        guard let d = self.input?.device, d.isWhiteBalanceModeSupported(.locked) else { self.report("Không hỗ trợ cân bằng trắng tay"); return }
+        do { try d.lockForConfiguration(); defer { d.unlockForConfiguration() }
+            var g = d.deviceWhiteBalanceGains(for: AVCaptureDevice.WhiteBalanceTemperatureAndTintValues(temperature:Float(kelvin),tint:0))
+            g.redGain = min(max(g.redGain,1),d.maxWhiteBalanceGain); g.greenGain = min(max(g.greenGain,1),d.maxWhiteBalanceGain); g.blueGain = min(max(g.blueGain,1),d.maxWhiteBalanceGain)
+            d.setWhiteBalanceModeLocked(with:g,completionHandler:nil)
+            DispatchQueue.main.async { self.temperature = kelvin }
+        } catch { self.report(error.localizedDescription) }
+    } }
+    func autoControls() { queue.async { guard let d = self.input?.device else { return }; do { try d.lockForConfiguration(); defer { d.unlockForConfiguration() }; if d.isExposureModeSupported(.continuousAutoExposure) { d.exposureMode = .continuousAutoExposure }; if d.isWhiteBalanceModeSupported(.continuousAutoWhiteBalance) { d.whiteBalanceMode = .continuousAutoWhiteBalance }; if d.isFocusModeSupported(.continuousAutoFocus) { d.focusMode = .continuousAutoFocus }; DispatchQueue.main.async { self.locked = false } } catch { self.report(error.localizedDescription) } } }
+    func beginPano() { queue.async { self.panoFrames = []; self.collecting = true; self.panoBusy = false; DispatchQueue.main.async { self.panoCount = 0; self.panoActive = true }; self.report("Chụp từng ảnh, dịch máy sang phải khoảng 1/3 khung") } }
+    func finishPano() { queue.async {
+        guard !self.panoBusy else { self.report("Chờ ảnh xử lý xong"); return }
+        let frames = self.panoFrames; self.collecting = false; self.panoFrames = []
+        DispatchQueue.main.async { self.panoActive = false; self.panoCount = 0 }
+        guard frames.count >= 2 else { self.report("Cần ít nhất 2 ảnh"); return }
+        DispatchQueue.global(qos:.userInitiated).async {
+            guard let image = self.stitch(frames), let data = image.jpegData(compressionQuality:0.95) else { self.report("Không ghép được: cần ảnh chồng lấp rõ"); return }
+            DispatchQueue.main.async { self.thumbnail = image }
+            PHPhotoLibrary.requestAuthorization(for:.addOnly) { status in
+                guard status == .authorized || status == .limited else { self.report("Cần quyền lưu ảnh"); return }
+                PHPhotoLibrary.shared().performChanges({ PHAssetCreationRequest.forAsset().addResource(with:.photo,data:data,options:nil) }) { ok,err in self.report(ok ? "Đã lưu Panorama" : (err?.localizedDescription ?? "Lỗi lưu")) }
+            }
+        }
+    } }
+    private func stitch(_ frames: [UIImage]) -> UIImage? {
+        guard let first = frames.first else { return nil }
+        var positions = [CGPoint.zero]
+        for i in 1..<frames.count {
+            guard let a = frames[i-1].cgImage, let b = frames[i].cgImage else { return nil }
+            let request = VNTranslationalImageRegistrationRequest(targetedCGImage:a)
+            do { try VNImageRequestHandler(cgImage:b).perform([request]) } catch { return nil }
+            guard let transform = request.results?.first?.alignmentTransform else { return nil }
+            let dx = transform.tx, dy = -transform.ty
+            guard abs(dx) > 10, abs(dx) < first.size.width*0.85, abs(dy) < first.size.height*0.25 else { return nil }
+            let p = positions[i-1]; positions.append(CGPoint(x:p.x+dx,y:p.y+dy))
+        }
+        let minX = positions.map{$0.x}.min() ?? 0, minY = positions.map{$0.y}.min() ?? 0
+        let maxX = zip(positions,frames).map{$0.0.x+$0.1.size.width}.max() ?? 0
+        let maxY = zip(positions,frames).map{$0.0.y+$0.1.size.height}.max() ?? 0
+        let width = maxX-minX, height = maxY-minY
+        guard width > 0, height > 0, width*height < 40000000 else { return nil }
+        let format = UIGraphicsImageRendererFormat(); format.scale = 1; format.opaque = true
+        return UIGraphicsImageRenderer(size:CGSize(width:width,height:height),format:format).image { ctx in
+            UIColor.black.setFill(); ctx.fill(CGRect(x:0,y:0,width:width,height:height))
+            for (p,img) in zip(positions,frames) { img.draw(at:CGPoint(x:p.x-minX,y:p.y-minY)) }
+        }
+    }
     private var rearLens = 0.5
     func flip() { queue.async { guard !self.movie.isRecording else { return }; self.changeLens(self.input?.device.position == .front ? self.rearLens : 1.0) } }
     @Published var zoom = 1.0
@@ -72,9 +141,11 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
     func select(_ value: Double) { queue.async { self.changeLens(value) } }
     func setZoom(_ value: Double) { queue.async { guard let d = self.input?.device else { return }; do { try d.lockForConfiguration(); let z = min(max(CGFloat(value), 1), min(d.maxAvailableVideoZoomFactor, 8)); d.videoZoomFactor = z; d.unlockForConfiguration(); DispatchQueue.main.async { self.zoom = Double(z) } } catch { self.report(error.localizedDescription) } } }
     func focus(_ point: CGPoint) { queue.async { guard let d = self.input?.device else { return }; do { try d.lockForConfiguration(); defer { d.unlockForConfiguration() }; if d.isFocusPointOfInterestSupported && d.isFocusModeSupported(.autoFocus) { d.focusPointOfInterest = point; d.focusMode = .autoFocus }; if d.isExposurePointOfInterestSupported && d.isExposureModeSupported(.continuousAutoExposure) { d.exposurePointOfInterest = point; d.exposureMode = .continuousAutoExposure } } catch { self.report(error.localizedDescription) } } }
-    func capture() { queue.async { guard self.input != nil, !self.movie.isRecording, self.photo.connection(with: .video)?.isActive == true else { return }; let prefs = UserDefaults.standard; let heic = prefs.string(forKey: "format") == "HEIC"; let codec: AVVideoCodecType = heic && self.photo.availablePhotoCodecTypes.contains(.hevc) ? .hevc : .jpeg; let s = AVCapturePhotoSettings(format: [AVVideoCodecKey: codec]); let q: AVCapturePhotoOutput.QualityPrioritization = prefs.string(forKey: "quality") == "Nhanh" ? .speed : .quality; s.photoQualityPrioritization = q.rawValue <= self.photo.maxPhotoQualityPrioritization.rawValue ? q : self.photo.maxPhotoQualityPrioritization; self.photo.capturePhoto(with: s, delegate: self) } }
+    func capture() { queue.async { guard self.input != nil, !self.movie.isRecording, self.photo.connection(with: .video)?.isActive == true else { return }; if self.collecting { guard !self.panoBusy, self.panoFrames.count < 12 else { return }; self.panoBusy = true }; let prefs = UserDefaults.standard; let heic = prefs.string(forKey: "format") == "HEIC"; let codec: AVVideoCodecType = heic && self.photo.availablePhotoCodecTypes.contains(.hevc) ? .hevc : .jpeg; let s = AVCapturePhotoSettings(format: [AVVideoCodecKey: codec]); let q: AVCapturePhotoOutput.QualityPrioritization = prefs.string(forKey: "quality") == "Nhanh" ? .speed : .quality; s.photoQualityPrioritization = q.rawValue <= self.photo.maxPhotoQualityPrioritization.rawValue ? q : self.photo.maxPhotoQualityPrioritization; self.photo.capturePhoto(with: s, delegate: self) } }
     func video() { queue.async { if self.movie.isRecording { self.movie.stopRecording(); return }; guard self.input != nil, self.movie.connection(with: .video)?.isActive == true else { return }; let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".mov"); self.movie.startRecording(to: url, recordingDelegate: self); DispatchQueue.main.async { self.recording = true } } }
-    func photoOutput(_ output: AVCapturePhotoOutput, didFinishProcessingPhoto p: AVCapturePhoto, error: Error?) { guard let original = p.fileDataRepresentation(), error == nil else { report(error?.localizedDescription ?? "Lỗi ảnh"); return }; let data = self.processPhoto(original); DispatchQueue.main.async { self.thumbnail = UIImage(data: data) }; PHPhotoLibrary.requestAuthorization(for: .addOnly) { status in guard status == .authorized || status == .limited else { self.report("Cần quyền lưu ảnh"); return }; PHPhotoLibrary.shared().performChanges({ PHAssetCreationRequest.forAsset().addResource(with: .photo, data: data, options: nil) }) { ok, err in self.report(ok ? "Đã lưu ảnh" : (err?.localizedDescription ?? "Lỗi lưu ảnh")) } } }
+    func photoOutput(_ output: AVCapturePhotoOutput, didFinishProcessingPhoto p: AVCapturePhoto, error: Error?) { guard let original = p.fileDataRepresentation(), error == nil else { queue.async { self.panoBusy = false }; report(error?.localizedDescription ?? "Lỗi ảnh"); return }; if collecting {
+        if let image = UIImage(data:original) { let scale = min(1,1600/max(image.size.width,image.size.height)); let size = CGSize(width:image.size.width*scale,height:image.size.height*scale); let fmt = UIGraphicsImageRendererFormat(); fmt.scale = 1; let normalized = UIGraphicsImageRenderer(size:size,format:fmt).image { _ in image.draw(in:CGRect(origin:.zero,size:size)) }; queue.async { self.panoFrames.append(normalized); self.panoBusy = false; let count = self.panoFrames.count; DispatchQueue.main.async { self.panoCount = count } } } else { queue.async { self.panoBusy = false } }; return
+        }; let data = self.processPhoto(original); DispatchQueue.main.async { self.thumbnail = UIImage(data: data) }; PHPhotoLibrary.requestAuthorization(for: .addOnly) { status in guard status == .authorized || status == .limited else { self.report("Cần quyền lưu ảnh"); return }; PHPhotoLibrary.shared().performChanges({ PHAssetCreationRequest.forAsset().addResource(with: .photo, data: data, options: nil) }) { ok, err in self.report(ok ? "Đã lưu ảnh" : (err?.localizedDescription ?? "Lỗi lưu ảnh")) } } }
     func processPhoto(_ data: Data) -> Data {
         let prefs = UserDefaults.standard
         let ratio = prefs.string(forKey: "ratio") ?? "4:3"
@@ -106,6 +177,42 @@ struct Preview: UIViewRepresentable {
 struct CameraView: View {
     @StateObject var camera = Camera()
     @State var video = false
+    @State var pano = false
+    @State var pro = false
+    @State var manualISO = 100.0
+    @State var manualSpeed = 60.0
+    @State var manualWB = 5500.0
+    @State var galleryItem: PhotosPickerItem?
+    @State var galleryImage: UIImage?
+    @State var galleryVideo: URL?
+    @State var galleryError = ""
+    @State var galleryLoading = false
+    @AppStorage("level") var level = false
+    @StateObject var horizon = Horizon()
+    var gallery: some View { NavigationStack { VStack {
+        PhotosPicker(selection:$galleryItem,matching:.any(of:[.images,.videos])) { Label("Chọn ảnh hoặc video trong thư viện",systemImage:"photo.on.rectangle") }.padding()
+        if galleryLoading { ProgressView() }
+        if let url = galleryVideo { VideoPlayer(player:AVPlayer(url:url)) }
+        else if let img = galleryImage ?? camera.thumbnail { Image(uiImage:img).resizable().scaledToFit() }
+        else { ContentUnavailableView("Thư viện ảnh",systemImage:"photo.on.rectangle") }
+        Text(galleryError).font(.caption)
+    }.navigationTitle("Ảnh & Video").toolbar { ToolbarItem(placement:.confirmationAction) { Button("Xong") { showPhoto = false } } }
+    .onChange(of:galleryItem) { _, item in
+        guard let item else { return }; galleryLoading = true; galleryError = ""; galleryVideo = nil; galleryImage = nil
+        Task { defer { galleryLoading = false }; do {
+            if item.supportedContentTypes.contains(where:{$0.conforms(to:.movie)}) { if let movie = try await item.loadTransferable(type:GalleryMovie.self) { galleryVideo = movie.url } }
+            else if let data = try await item.loadTransferable(type:Data.self) { galleryImage = UIImage(data:data) }
+        } catch { galleryError = error.localizedDescription } }
+    } } }
+    var proView: some View { NavigationStack { Form {
+        Section("Phơi sáng") {
+            Text("ISO \(Int(camera.iso))"); Slider(value:$manualISO,in:25...1600,step:25)
+            Text("Tốc độ 1/\(Int(manualSpeed)) s"); Slider(value:$manualSpeed,in:15...1000,step:5)
+            Button("Áp dụng ISO / màn trập") { camera.manualExposure(manualISO,1/manualSpeed) }
+        }
+        Section("Cân bằng trắng") { Text("\(Int(manualWB)) K"); Slider(value:$manualWB,in:2500...9000,step:100); Button("Áp dụng WB") { camera.whiteBalance(manualWB) } }
+        Button("Trở về tự động") { camera.autoControls() }
+    }.navigationTitle("Chỉnh tay").toolbar { ToolbarItem(placement:.confirmationAction) { Button("Xong") { pro = false } } } } }
     @AppStorage("grid") var grid = true
     @AppStorage("ratio") var ratio = "4:3"
     @AppStorage("format") var format = "JPEG"
@@ -120,7 +227,7 @@ struct CameraView: View {
     @State var showPhoto = false
     let clock = Timer.publish(every: 1, on: .main, in: .common).autoconnect()
     func shutter() {
-        if video { camera.video(); return }
+        if pano { if !camera.panoActive { camera.beginPano() } else { camera.capture() }; return }; if video { camera.video(); return }
         guard countdown == 0 else { return }
         if timer == 0 { camera.capture(); return }
         countdown = timer
@@ -139,19 +246,37 @@ struct CameraView: View {
             Button("Áp dụng video") { camera.configureVideo(resolution, fps) }
             Text("Đang áp dụng: \(camera.resolution) / \(camera.fps) fps").font(.caption)
         }
-        Section("Giao diện") { Toggle("Lưới bố cục", isOn: $grid) }
+        Section("Giao diện") { Toggle("Lưới bố cục", isOn: $grid); Toggle("Cân bằng đường chân trời",isOn:$level) }
     }.navigationTitle("Cài đặt").toolbar { ToolbarItem(placement: .confirmationAction) { Button("Xong") { settings = false } } } } }
     @State var base = 1.0
     var body: some View { VStack(spacing: 14) {
         HStack { Button { camera.toggleTorch() } label: { Image(systemName: camera.torch ? "bolt.fill" : "bolt.slash") }; Spacer(); Text(camera.recording ? String(format:"%02d:%02d",elapsed/60,elapsed%60) : "DualCam Pro").bold(); Spacer(); Button { settings = true } label: { Image(systemName: "gearshape") }.disabled(camera.recording) }.padding(.horizontal)
-        ZStack { Preview(camera: camera).gesture(MagnificationGesture().onChanged { camera.setZoom(base * Double($0)) }.onEnded { _ in base = camera.zoom }); if grid { GeometryReader { g in Path { p in for i in 1...2 { let x = g.size.width * CGFloat(i)/3; let y = g.size.height * CGFloat(i)/3; p.move(to: CGPoint(x:x,y:0)); p.addLine(to: CGPoint(x:x,y:g.size.height)); p.move(to: CGPoint(x:0,y:y)); p.addLine(to: CGPoint(x:g.size.width,y:y)) } }.stroke(.white.opacity(0.4), lineWidth: 1) }.allowsHitTesting(false) } ; if countdown > 0 { Text("\(countdown)").font(.system(size: 80, weight: .bold)) } }.clipped()
-        HStack { ForEach([0.5,3.0], id: \.self) { lens in Button { camera.select(lens); base = 1; if video { camera.configureVideo(resolution, fps) } } label: { Text(lens == 0.5 ? "0.5x" : "3x").padding(12).background(.gray.opacity(0.3), in: Circle()).foregroundStyle(camera.lens == lens ? .yellow : .white) }.disabled(camera.recording) } }
+        ZStack { Preview(camera: camera).gesture(MagnificationGesture().onChanged { camera.setZoom(base * Double($0)) }.onEnded { _ in base = camera.zoom }); if grid { GeometryReader { g in Path { p in for i in 1...2 { let x = g.size.width * CGFloat(i)/3; let y = g.size.height * CGFloat(i)/3; p.move(to: CGPoint(x:x,y:0)); p.addLine(to: CGPoint(x:x,y:g.size.height)); p.move(to: CGPoint(x:0,y:y)); p.addLine(to: CGPoint(x:g.size.width,y:y)) } }.stroke(.white.opacity(0.4), lineWidth: 1) }.allowsHitTesting(false) } ; if level { Rectangle().fill(abs(horizon.angle) < 0.035 ? Color.green : Color.yellow).frame(width:90,height:2).rotationEffect(.radians(horizon.angle)).allowsHitTesting(false) }; if countdown > 0 { Text("\(countdown)").font(.system(size: 80, weight: .bold)) } }.clipped()
+        HStack { ForEach([0.5,3.0], id: \.self) { lens in Button { camera.select(lens); base = 1; if video { camera.configureVideo(resolution, fps) } } label: { Text(lens == 0.5 ? "0.5x" : "3x").padding(12).background(.gray.opacity(0.3), in: Circle()).foregroundStyle(camera.lens == lens ? .yellow : .white) }.disabled(camera.recording || camera.panoActive) } }
         HStack { Text(String(format:"%.1fx",camera.lens * camera.zoom)); Slider(value: Binding(get:{camera.zoom},set:{camera.setZoom($0); base = $0}), in: 1...max(1.01,camera.maximum)) }.padding(.horizontal)
-        HStack(spacing: 30) { Button("ẢNH") { video = false }.foregroundStyle(video ? .white : .yellow); Button("VIDEO") { video = true; camera.configureVideo(resolution, fps) }.foregroundStyle(video ? .yellow : .white) }.disabled(camera.recording)
+        HStack(spacing: 30) { Button("ẢNH") { video = false; pano = false }.foregroundStyle(!video && !pano ? .yellow : .white); Button("VIDEO") { video = true; pano = false; camera.configureVideo(resolution, fps) }.foregroundStyle(video ? .yellow : .white); Button("PANO") { pano = true; video = false }.foregroundStyle(pano ? .yellow : .white); Button("PRO") { pro = true } }.disabled(camera.recording || camera.panoActive)
+        if pano { HStack { Text(camera.panoActive ? "Ảnh: \(camera.panoCount) / 12" : "Bấm chụp để bắt đầu"); if camera.panoActive { Button("Ghép & lưu") { camera.finishPano() } } }.font(.caption) }
         HStack { Button { camera.toggleLock() } label: { Image(systemName: camera.locked ? "lock.fill" : "lock.open") }; Image(systemName:"sun.max"); Slider(value: Binding(get:{camera.exposure},set:{camera.setExposure($0)}), in: -2...2); Text(String(format:"%+.1f",camera.exposure)).font(.caption) }.padding(.horizontal)
-        HStack { Button { if camera.thumbnail != nil { showPhoto = true } else if let url = URL(string: "photos-redirect://") { UIApplication.shared.open(url) } } label: { if let image = camera.thumbnail { Image(uiImage:image).resizable().scaledToFill().frame(width:44,height:44).clipped().cornerRadius(8) } else { Image(systemName:"photo.on.rectangle").frame(width:44,height:44) } }.accessibilityLabel("Xem ảnh nhanh"); Spacer()
+        HStack { Button { showPhoto = true } label: { if let image = camera.thumbnail { Image(uiImage:image).resizable().scaledToFill().frame(width:44,height:44).clipped().cornerRadius(8) } else { Image(systemName:"photo.on.rectangle").frame(width:44,height:44) } }.accessibilityLabel("Xem ảnh nhanh"); Spacer()
         Button { shutter() } label: { ZStack { Circle().stroke(.white,lineWidth:3).frame(width:76,height:76); if camera.recording { RoundedRectangle(cornerRadius:5).fill(.red).frame(width:32,height:32) } else { Circle().fill(video ? .red : .white).frame(width:64,height:64) } } }.disabled(!camera.ready || countdown > 0)
-        Spacer(); Button { camera.flip(); base = 1; if video { camera.configureVideo(resolution, fps) } } label: { Image(systemName:"arrow.triangle.2.circlepath.camera").font(.system(size:23)).frame(width:44,height:44).background(.gray.opacity(0.25), in: Circle()) }.disabled(camera.recording || countdown > 0).accessibilityLabel("Chuyển camera trước hoặc sau") }.padding(.horizontal,24)
+        Spacer(); Button { camera.flip(); base = 1; if video { camera.configureVideo(resolution, fps) } } label: { Image(systemName:"arrow.triangle.2.circlepath.camera").font(.system(size:23)).frame(width:44,height:44).background(.gray.opacity(0.25), in: Circle()) }.disabled(camera.recording || countdown > 0 || camera.panoActive).accessibilityLabel("Chuyển camera trước hoặc sau") }.padding(.horizontal,24)
         Text(camera.message).font(.caption).frame(height:28)
-    }.foregroundStyle(.white).background(.black).preferredColorScheme(.dark).task { camera.start() }.sheet(isPresented:$settings) { settingsView }.sheet(isPresented:$showPhoto) { if let image = camera.thumbnail { Image(uiImage:image).resizable().scaledToFit().padding() } }.onReceive(clock) { _ in if camera.recording { elapsed += 1 } else { elapsed = 0 }; if countdown > 0 { countdown -= 1; if countdown == 0 { camera.capture() } } } }
+    }.foregroundStyle(.white).background(.black).preferredColorScheme(.dark).task { camera.start() }.sheet(isPresented:$settings) { settingsView }.sheet(isPresented:$showPhoto) { gallery }.sheet(isPresented:$pro) { proView }.onAppear { horizon.start() }.onDisappear { horizon.stop() }.onReceive(clock) { _ in if camera.recording { elapsed += 1 } else { elapsed = 0 }; if countdown > 0 { countdown -= 1; if countdown == 0 { camera.capture() } } } }
+}
+
+final class Horizon: ObservableObject {
+    private let motion = CMMotionManager()
+    @Published var angle = 0.0
+    func start() { guard motion.isDeviceMotionAvailable else { return }; motion.deviceMotionUpdateInterval = 0.1; motion.startDeviceMotionUpdates(to:.main) { [weak self] data,_ in if let g = data?.gravity { self?.angle = atan2(g.x,-g.y) } } }
+    func stop() { motion.stopDeviceMotionUpdates() }
+}
+struct GalleryMovie: Transferable {
+    let url: URL
+    static var transferRepresentation: some TransferRepresentation {
+        FileRepresentation(contentType:.movie) { movie in SentTransferredFile(movie.url) } importing: { received in
+            let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString).appendingPathExtension(received.file.pathExtension)
+            try FileManager.default.copyItem(at:received.file,to:url)
+            return GalleryMovie(url:url)
+        }
+    }
 }

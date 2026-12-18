@@ -24,7 +24,8 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
     private var askingForAccess = false
     private var configured = false
     private var burstGeneration = 0
-    @Published private(set) var previewGeneration = 0
+    private var needsPreviewCheck = false
+    @Published private(set) var previewRecoveryRequest = 0
     @Published var lens = 0.5
     @Published var front = false
     @Published var iso = 100.0
@@ -127,9 +128,10 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
                 self.prepareOrResume()
             } else {
                 self.burstGeneration += 1
+                self.needsPreviewCheck = true
                 DispatchQueue.main.async { self.ready = false }
                 if self.movie.isRecording { self.movie.stopRecording() }
-                if self.session.isRunning || self.session.isInterrupted { self.session.stopRunning() }
+                // Let iOS interrupt and resume capture; don't force a cold restart.
             }
         }
     }
@@ -167,8 +169,11 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
         }
     }
 
-    func recoverSession() {
-        queue.async { self.resumeSession() }
+    func recoverSession(checkPreview: Bool = false) {
+        queue.async {
+            if checkPreview { self.needsPreviewCheck = true }
+            self.resumeSession()
+        }
     }
 
     private func resumeSession() {
@@ -181,9 +186,11 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
         guard input != nil else { return }
         if !session.isRunning { session.startRunning() }
         guard session.isRunning, !session.isInterrupted else { return }
+        let checkPreview = needsPreviewCheck
+        needsPreviewCheck = false
         DispatchQueue.main.async {
-            self.previewGeneration += 1
             self.ready = true
+            if checkPreview { self.previewRecoveryRequest += 1 }
         }
     }
 
@@ -301,10 +308,35 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
 struct Preview: UIViewRepresentable {
     let camera: Camera
     let orientation: AVCaptureVideoOrientation
+    let recoveryRequest: Int
     class Surface: UIView {
         override class var layerClass: AnyClass { AVCaptureVideoPreviewLayer.self }
         var preview: AVCaptureVideoPreviewLayer { layer as! AVCaptureVideoPreviewLayer }
         var camera: Camera?
+        var lastRecoveryRequest = 0
+        var orientation: AVCaptureVideoOrientation = .portrait
+
+        func applyPreviewOrientation() {
+            if let connection = preview.connection, connection.isVideoOrientationSupported {
+                connection.videoOrientation = orientation
+            }
+        }
+
+        func recoverPreviewIfNeeded(_ request: Int) {
+            guard request != lastRecoveryRequest else { return }
+            lastRecoveryRequest = request
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { [weak self] in
+                guard let self, self.lastRecoveryRequest == request,
+                      self.window != nil, UIApplication.shared.applicationState == .active,
+                      let session = self.preview.session, session.isRunning, !session.isInterrupted,
+                      !self.preview.isPreviewing else { return }
+                // Recover only the preview connection; keep the capture session and lens.
+                self.preview.session = nil
+                self.preview.session = session
+                self.applyPreviewOrientation()
+            }
+        }
+
         let target = UIView()
         let sun = UILabel()
         let exposureTrack = UIView()
@@ -331,7 +363,11 @@ struct Preview: UIViewRepresentable {
         v.sun.isUserInteractionEnabled = true; v.sun.addGestureRecognizer(UIPanGestureRecognizer(target:v,action:#selector(Surface.light(_:))))
         let tap = UITapGestureRecognizer(target:v,action:#selector(Surface.tap(_:))); let hold = UILongPressGestureRecognizer(target:v,action:#selector(Surface.hold(_:))); tap.require(toFail:hold); v.addGestureRecognizer(tap); v.addGestureRecognizer(hold); return v
     }
-    func updateUIView(_ v: Surface, context: Context) { if let c = v.preview.connection, c.isVideoOrientationSupported { c.videoOrientation = orientation } }
+    func updateUIView(_ v: Surface, context: Context) {
+        v.orientation = orientation
+        v.applyPreviewOrientation()
+        v.recoverPreviewIfNeeded(recoveryRequest)
+    }
 }
 struct CameraView: View {
     @Environment(\.scenePhase) private var scenePhase
@@ -448,7 +484,7 @@ struct CameraView: View {
         let previewWidth = max(w,h*sensorAspect)
         let previewHeight = previewWidth/sensorAspect
         ZStack {
-            Preview(camera:camera,orientation:.portrait).id(camera.previewGeneration).frame(width:previewWidth,height:previewHeight).gesture(MagnificationGesture().onChanged { if pinchStart == nil { pinchStart = camera.lens*camera.zoom }; camera.absoluteZoom((pinchStart ?? 1)*Double($0)) }.onEnded { _ in pinchStart = nil; base = camera.lens * camera.zoom })
+            Preview(camera:camera,orientation:.portrait,recoveryRequest:camera.previewRecoveryRequest).frame(width:previewWidth,height:previewHeight).gesture(MagnificationGesture().onChanged { if pinchStart == nil { pinchStart = camera.lens*camera.zoom }; camera.absoluteZoom((pinchStart ?? 1)*Double($0)) }.onEnded { _ in pinchStart = nil; base = camera.lens * camera.zoom })
             Path { p in p.addRect(CGRect(origin:.zero,size:g.size)); p.addRect(rect) }.fill(Color.black.opacity(dimOutside ? 0.72 : 1),style:FillStyle(eoFill:true)).allowsHitTesting(false)
             Rectangle().stroke(.white.opacity(0.4),lineWidth:1).frame(width:w,height:h).allowsHitTesting(false)
             if grid { GeometryReader { area in
@@ -494,11 +530,11 @@ struct CameraView: View {
     }.padding(.vertical,6) }.foregroundStyle(.white).preferredColorScheme(.dark).onChange(of: scenePhase, initial: true) { _, phase in
         if phase == .active { camera.setForeground(true) }
         else if phase == .background { countdown = 0; camera.setForeground(false) }
-    }.onReceive(NotificationCenter.default.publisher(for: AVCaptureSession.interruptionEndedNotification, object: camera.session)) { _ in
+    }.onReceive(NotificationCenter.default.publisher(for: AVCaptureSession.interruptionEndedNotification, object: camera.session).receive(on: DispatchQueue.main)) { _ in
         camera.recoverSession()
-    }.onReceive(NotificationCenter.default.publisher(for: AVCaptureSession.runtimeErrorNotification, object: camera.session)) { note in
+    }.onReceive(NotificationCenter.default.publisher(for: AVCaptureSession.runtimeErrorNotification, object: camera.session).receive(on: DispatchQueue.main)) { note in
         if let error = note.userInfo?[AVCaptureSessionErrorKey] as? AVError, error.code == .mediaServicesWereReset {
-            camera.recoverSession()
+            camera.recoverSession(checkPreview: true)
         }
     }.sheet(isPresented:$settings) { settingsView }.sheet(isPresented:$showPhoto) { gallery }.sheet(isPresented:$pro) { proView }.onAppear { horizon.start(); UIDevice.current.beginGeneratingDeviceOrientationNotifications() }.onDisappear { horizon.stop(); UIDevice.current.endGeneratingDeviceOrientationNotifications() }.onReceive(horizon.$deviceOrientation.removeDuplicates()) { value in orientation = value; if !camera.recording { camera.orient(value) } }.onReceive(clock) { _ in if camera.recording { elapsed += 1 } else { elapsed = 0 }; if countdown > 0 { countdown -= 1; if countdown == 0 { camera.orient(horizon.deviceOrientation); if burstMode { camera.burst() } else { camera.capture() } } } } }
 }

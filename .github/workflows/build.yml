@@ -10,8 +10,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: brew install xcodegen
+      - run: swift Scripts/Icon.swift
       - run: xcodegen generate
-      - run: xcodebuild -project DualCamPro.xcodeproj -scheme DualCamPro -configuration Release -sdk iphoneos -derivedDataPath build CODE_SIGNING_ALLOWED=NO build
+      - run: xcodebuild -project DualCamPro.xcodeproj -scheme DualCamPro -configuration Release -sdk iphoneos -derivedDataPath build CODE_SIGNING_ALLOWED=NO ASSETCATALOG_COMPILER_APPICON_NAME=AppIcon build
       - run: |
           mkdir -p Payload
           cp -R build/Build/Products/Release-iphoneos/DualCamPro.app Payload/

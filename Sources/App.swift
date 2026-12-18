@@ -8,6 +8,8 @@ import PhotosUI
 import AVKit
 import CoreMotion
 import Vision
+import CoreImage
+import CoreImage.CIFilterBuiltins
 
 @main struct DualCamApp: App { var body: some Scene { WindowGroup { CameraView() } } }
 final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, AVCaptureFileOutputRecordingDelegate {
@@ -142,16 +144,21 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
     func select(_ value: Double) { queue.async { self.changeLens(value) } }
     func setZoom(_ value: Double) { queue.async { guard let d = self.input?.device else { return }; do { try d.lockForConfiguration(); let z = min(max(CGFloat(value), 1), min(d.maxAvailableVideoZoomFactor, 8)); d.videoZoomFactor = z; d.unlockForConfiguration(); DispatchQueue.main.async { self.zoom = Double(z) } } catch { self.report(error.localizedDescription) } } }
     func focus(_ point: CGPoint) { queue.async { guard let d = self.input?.device else { return }; do { try d.lockForConfiguration(); defer { d.unlockForConfiguration() }; if d.isFocusPointOfInterestSupported && d.isFocusModeSupported(.autoFocus) { d.focusPointOfInterest = point; d.focusMode = .autoFocus }; if d.isExposurePointOfInterestSupported && d.isExposureModeSupported(.continuousAutoExposure) { d.exposurePointOfInterest = point; d.exposureMode = .continuousAutoExposure } } catch { self.report(error.localizedDescription) } } }
-    func capture() { queue.async { guard self.input != nil, !self.movie.isRecording, self.photo.connection(with: .video)?.isActive == true else { return }; if self.collecting { guard !self.panoBusy, self.panoFrames.count < 12 else { return }; self.panoBusy = true }; let prefs = UserDefaults.standard; let heic = prefs.string(forKey: "format") == "HEIC"; let codec: AVVideoCodecType = heic && self.photo.availablePhotoCodecTypes.contains(.hevc) ? .hevc : .jpeg; let s = AVCapturePhotoSettings(format: [AVVideoCodecKey: codec]); let q: AVCapturePhotoOutput.QualityPrioritization = prefs.string(forKey: "quality") == "Nhanh" ? .speed : .quality; s.photoQualityPrioritization = q.rawValue <= self.photo.maxPhotoQualityPrioritization.rawValue ? q : self.photo.maxPhotoQualityPrioritization; self.photo.capturePhoto(with: s, delegate: self) } }
+    func burst() { for i in 0..<5 { queue.asyncAfter(deadline:.now()+Double(i)*0.65) { self.capture() } } }
+    func capture() { queue.async { guard self.input != nil, self.photo.connection(with: .video)?.isActive == true else { return }; if self.collecting { guard !self.panoBusy, self.panoFrames.count < 12 else { return }; self.panoBusy = true }; let prefs = UserDefaults.standard; let heic = prefs.string(forKey: "format") == "HEIC"; let codec: AVVideoCodecType = heic && self.photo.availablePhotoCodecTypes.contains(.hevc) ? .hevc : .jpeg; let raw = prefs.string(forKey:"format") == "RAW" && !self.collecting && !self.movie.isRecording; let s: AVCapturePhotoSettings; if raw, let pixel = self.photo.availableRawPhotoPixelFormatTypes.first { s = AVCapturePhotoSettings(rawPixelFormatType:pixel) } else { if raw { self.report("RAW không hỗ trợ, lưu JPEG") }; s = AVCapturePhotoSettings(format:[AVVideoCodecKey:codec]) }; let q: AVCapturePhotoOutput.QualityPrioritization = prefs.string(forKey: "quality") == "Nhanh" ? .speed : .quality; s.photoQualityPrioritization = q.rawValue <= self.photo.maxPhotoQualityPrioritization.rawValue ? q : self.photo.maxPhotoQualityPrioritization; self.photo.capturePhoto(with: s, delegate: self) } }
     func video() { queue.async { if self.movie.isRecording { self.movie.stopRecording(); return }; guard self.input != nil, self.movie.connection(with: .video)?.isActive == true else { return }; let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".mov"); if let connection = self.movie.connection(with:.video) { if connection.isVideoStabilizationSupported { connection.preferredVideoStabilizationMode = UserDefaults.standard.object(forKey:"stabilize") == nil || UserDefaults.standard.bool(forKey:"stabilize") ? .auto : .off }; let codec: AVVideoCodecType = UserDefaults.standard.string(forKey:"codec") == "H.264" ? .h264 : .hevc; if self.movie.availableVideoCodecTypes.contains(codec) { self.movie.setOutputSettings([AVVideoCodecKey:codec],for:connection) } }; self.movie.startRecording(to: url, recordingDelegate: self); DispatchQueue.main.async { self.recording = true } } }
     func photoOutput(_ output: AVCapturePhotoOutput, didFinishProcessingPhoto p: AVCapturePhoto, error: Error?) { guard let original = p.fileDataRepresentation(), error == nil else { queue.async { self.panoBusy = false }; report(error?.localizedDescription ?? "Lỗi ảnh"); return }; if collecting {
         if let image = UIImage(data:original) { let scale = min(1,1600/max(image.size.width,image.size.height)); let size = CGSize(width:image.size.width*scale,height:image.size.height*scale); let fmt = UIGraphicsImageRendererFormat(); fmt.scale = 1; let normalized = UIGraphicsImageRenderer(size:size,format:fmt).image { _ in image.draw(in:CGRect(origin:.zero,size:size)) }; queue.async { self.panoFrames.append(normalized); self.panoBusy = false; let count = self.panoFrames.count; DispatchQueue.main.async { self.panoCount = count } } } else { queue.async { self.panoBusy = false } }; return
-        }; let data = self.processPhoto(original); DispatchQueue.main.async { self.thumbnail = UIImage(data: data) }; PHPhotoLibrary.requestAuthorization(for: .addOnly) { status in guard status == .authorized || status == .limited else { self.report("Cần quyền lưu ảnh"); return }; PHPhotoLibrary.shared().performChanges({ PHAssetCreationRequest.forAsset().addResource(with: .photo, data: data, options: nil) }) { ok, err in self.report(ok ? "Đã lưu ảnh" : (err?.localizedDescription ?? "Lỗi lưu ảnh")) } } }
+        }; let data = p.isRawPhoto ? original : self.processPhoto(original); DispatchQueue.main.async { self.thumbnail = UIImage(data: data) }; PHPhotoLibrary.requestAuthorization(for: .addOnly) { status in guard status == .authorized || status == .limited else { self.report("Cần quyền lưu ảnh"); return }; PHPhotoLibrary.shared().performChanges({ PHAssetCreationRequest.forAsset().addResource(with: .photo, data: data, options: nil) }) { ok, err in self.report(ok ? "Đã lưu ảnh" : (err?.localizedDescription ?? "Lỗi lưu ảnh")) } } }
     func processPhoto(_ data: Data) -> Data {
         let prefs = UserDefaults.standard
         let ratio = prefs.string(forKey: "ratio") ?? "4:3"
         let limit = prefs.integer(forKey: "pixels")
-        guard ratio != "4:3" || limit > 0, let image = UIImage(data: data) else { return data }
+        let effect = prefs.string(forKey:"effect") ?? "Gốc"
+        let stamp = prefs.bool(forKey:"stamp")
+        let enhance = prefs.bool(forKey:"enhance")
+        guard ratio != "4:3" || limit > 0 || effect != "Gốc" || stamp || enhance, var image = UIImage(data: data) else { return data }
+        if let input = CIImage(image:image) { var result = input; if enhance { result = result.applyingFilter("CIHighlightShadowAdjust",parameters:["inputShadowAmount":0.55,"inputHighlightAmount":0.8]) }; let name = effect == "Film" ? "CIPhotoEffectInstant" : effect == "B&W" ? "CIPhotoEffectMono" : effect == "Vintage" ? "CIPhotoEffectTransfer" : effect == "Cinematic" ? "CIPhotoEffectProcess" : ""; if !name.isEmpty { result = result.applyingFilter(name) }; if let cg = CIContext().createCGImage(result,from:result.extent) { image = UIImage(cgImage:cg) } }
         let size = CGSize(width: image.size.width * image.scale, height: image.size.height * image.scale)
         let landscape = size.width > size.height
         let aspect: CGFloat = ratio == "1:1" ? 1 : (ratio == "16:9" ? (landscape ? 16/9 : 9/16) : size.width/size.height)
@@ -159,11 +166,11 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
         let scale = limit > 0 ? min(1, CGFloat(limit)/max(w,h)) : 1
         let target = CGSize(width: max(1,floor(w*scale)), height: max(1,floor(h*scale)))
         let format = UIGraphicsImageRendererFormat(); format.scale = 1; format.opaque = true
-        let rendered = UIGraphicsImageRenderer(size: target, format: format).image { _ in image.draw(in: CGRect(x: (w-size.width)*scale/2, y: (h-size.height)*scale/2, width: size.width*scale, height: size.height*scale)) }
+        let rendered = UIGraphicsImageRenderer(size: target, format: format).image { _ in image.draw(in: CGRect(x: (w-size.width)*scale/2, y: (h-size.height)*scale/2, width: size.width*scale, height: size.height*scale)); if stamp { let label = DateFormatter.localizedString(from:Date(),dateStyle:.short,timeStyle:.short) as NSString; let attrs:[NSAttributedString.Key:Any] = [.font:UIFont.monospacedDigitSystemFont(ofSize:max(12,target.width*0.025),weight:.semibold),.foregroundColor:UIColor.white,.backgroundColor:UIColor.black.withAlphaComponent(0.6)]; let bounds = label.size(withAttributes:attrs); label.draw(at:CGPoint(x:max(0,target.width-bounds.width-12),y:max(0,target.height-bounds.height-12)),withAttributes:attrs) } }
         guard let cg = rendered.cgImage else { return data }
         let output = NSMutableData()
         let type = prefs.string(forKey: "format") == "HEIC" ? UTType.heic.identifier : UTType.jpeg.identifier
-        guard let dest = CGImageDestinationCreateWithData(output, type as CFString, 1, nil) else { return data }
+        guard let dest = CGImageDestinationCreateWithData(output as CFMutableData, type as CFString, 1, nil) else { return data }
         CGImageDestinationAddImage(dest, cg, [kCGImageDestinationLossyCompressionQuality: 0.95] as CFDictionary)
         return CGImageDestinationFinalize(dest) ? output as Data : data
     }
@@ -231,22 +238,26 @@ struct CameraView: View {
     func shutter() {
         if pano { if !camera.panoActive { camera.beginPano() } else { camera.capture() }; return }; if video { camera.video(); return }
         guard countdown == 0 else { return }
-        if timer == 0 { camera.capture(); return }
+        if timer == 0 { if burstMode { camera.burst() } else { camera.capture() }; return }
         countdown = timer
     }
     var settingsView: some View { NavigationStack { Form {
         Section("Ảnh") {
             Picker("Tỷ lệ", selection: $ratio) { ForEach(["4:3","16:9","1:1"], id: \.self) { Text($0) } }
             Picker("Kích thước cạnh dài", selection: $pixels) { Text("Gốc").tag(0); Text("2048 px").tag(2048); Text("1080 px").tag(1080) }
-            Picker("Định dạng", selection: $format) { Text("JPEG").tag("JPEG"); Text("HEIC").tag("HEIC") }
+            Picker("Định dạng", selection: $format) { Text("JPEG").tag("JPEG"); Text("HEIC").tag("HEIC"); Text("RAW/DNG").tag("RAW") }
             Picker("Ưu tiên chụp", selection: $quality) { Text("Chất lượng cao").tag("Cao"); Text("Nhanh").tag("Nhanh") }
+            Toggle("Chụp liên tiếp 5 ảnh",isOn:$burstMode)
+            Toggle("Tăng chi tiết sáng tối (ảnh đơn)",isOn:$enhance)
+            Toggle("Ghi ngày giờ",isOn:$stamp)
+            Picker("Bộ lọc ảnh lưu",selection:$effect) { ForEach(["Gốc","Film","B&W","Vintage","Cinematic"],id:\.self) { Text($0) } }
             Picker("Hẹn giờ", selection: $timer) { ForEach([0,3,5,10], id: \.self) { Text($0 == 0 ? "Tắt" : "\($0) giây").tag($0) } }
         }
         Section("Video") {
             Toggle("Chống rung tự động",isOn:$stabilize)
             Picker("Codec",selection:$codec) { Text("HEVC").tag("HEVC"); Text("H.264").tag("H.264") }
             Picker("Độ phân giải", selection: $resolution) { ForEach(["720p","1080p","4K"], id: \.self) { Text($0) } }
-            Picker("FPS", selection: $fps) { ForEach([24,30,60], id: \.self) { Text("\($0)").tag($0) } }
+            Picker("FPS", selection: $fps) { ForEach([24,30,60,120,240], id: \.self) { Text("\($0)").tag($0) } }
             Button("Áp dụng video") { camera.configureVideo(resolution, fps) }
             Text("Đang áp dụng: \(camera.resolution) / \(camera.fps) fps").font(.caption)
         }
@@ -257,6 +268,11 @@ struct CameraView: View {
     @AppStorage("stabilize") var stabilize = true
     @AppStorage("codec") var codec = "HEVC"
     @State var focusPosition = 0.5
+    @AppStorage("effect") var effect = "Gốc"
+    @AppStorage("stamp") var stamp = false
+    @AppStorage("enhance") var enhance = false
+    @AppStorage("burst") var burstMode = false
+    @State var slow = false
     var frameAspect: CGFloat { video ? 9.0/16 : (pano ? 3.0/4 : (ratio == "1:1" ? 1 : ratio == "16:9" ? 9.0/16 : 3.0/4)) }
     var viewfinder: some View { GeometryReader { g in
         let w = min(g.size.width,g.size.height*frameAspect)
@@ -281,13 +297,14 @@ struct CameraView: View {
         HStack { ForEach([0.5,3.0], id: \.self) { lens in Button { camera.select(lens); base = 1; if video { camera.configureVideo(resolution, fps) } } label: { Text(lens == 0.5 ? "0.5x" : "3x").padding(12).background(.gray.opacity(0.3), in: Circle()).foregroundStyle(camera.lens == lens ? .yellow : .white) }.disabled(camera.recording || camera.panoActive) } }
         HStack { Text(String(format:"%.1fx",camera.lens * camera.zoom)); Slider(value: Binding(get:{camera.zoom},set:{camera.setZoom($0); base = $0}), in: 1...max(1.01,camera.maximum)) }.padding(.horizontal)
         HStack(spacing: 30) { Button("ẢNH") { video = false; pano = false }.foregroundStyle(!video && !pano ? .yellow : .white); Button("VIDEO") { video = true; pano = false; camera.configureVideo(resolution, fps) }.foregroundStyle(video ? .yellow : .white); Button("PANO") { pano = true; video = false }.foregroundStyle(pano ? .yellow : .white); Button("PRO") { pro = true } }.disabled(camera.recording || camera.panoActive)
+        if video && camera.recording { Button { camera.capture() } label: { Label("Chụp ảnh",systemImage:"camera") }.font(.caption) }
         if pano { HStack { Text(camera.panoActive ? "Ảnh: \(camera.panoCount) / 12" : "Bấm chụp để bắt đầu"); if camera.panoActive { Button("Ghép & lưu") { camera.finishPano() } } }.font(.caption) }
         HStack { Button { camera.toggleLock() } label: { Image(systemName: camera.locked ? "lock.fill" : "lock.open") }; Image(systemName:"sun.max"); Slider(value: Binding(get:{camera.exposure},set:{camera.setExposure($0)}), in: -2...2); Text(String(format:"%+.1f",camera.exposure)).font(.caption) }.padding(.horizontal)
         HStack { Button { showPhoto = true } label: { if let image = camera.thumbnail { Image(uiImage:image).resizable().scaledToFill().frame(width:44,height:44).clipped().cornerRadius(8) } else { Image(systemName:"photo.on.rectangle").frame(width:44,height:44) } }.accessibilityLabel("Xem ảnh nhanh"); Spacer()
         Button { shutter() } label: { ZStack { Circle().stroke(.white,lineWidth:3).frame(width:76,height:76); if camera.recording { RoundedRectangle(cornerRadius:5).fill(.red).frame(width:32,height:32) } else { Circle().fill(video ? .red : .white).frame(width:64,height:64) } } }.disabled(!camera.ready || countdown > 0)
         Spacer(); Button { camera.flip(); base = 1; if video { camera.configureVideo(resolution, fps) } } label: { Image(systemName:"arrow.triangle.2.circlepath.camera").font(.system(size:23)).frame(width:44,height:44).background(.gray.opacity(0.25), in: Circle()) }.disabled(camera.recording || countdown > 0 || camera.panoActive).accessibilityLabel("Chuyển camera trước hoặc sau") }.padding(.horizontal,24)
         Text(camera.message).font(.caption).frame(height:28)
-    }.padding(.vertical,6) }.foregroundStyle(.white).preferredColorScheme(.dark).task { camera.start() }.sheet(isPresented:$settings) { settingsView }.sheet(isPresented:$showPhoto) { gallery }.sheet(isPresented:$pro) { proView }.onAppear { horizon.start() }.onDisappear { horizon.stop() }.onReceive(clock) { _ in if camera.recording { elapsed += 1 } else { elapsed = 0 }; if countdown > 0 { countdown -= 1; if countdown == 0 { camera.capture() } } } }
+    }.padding(.vertical,6) }.foregroundStyle(.white).preferredColorScheme(.dark).task { camera.start() }.sheet(isPresented:$settings) { settingsView }.sheet(isPresented:$showPhoto) { gallery }.sheet(isPresented:$pro) { proView }.onAppear { horizon.start() }.onDisappear { horizon.stop() }.onReceive(clock) { _ in if camera.recording { elapsed += 1 } else { elapsed = 0 }; if countdown > 0 { countdown -= 1; if countdown == 0 { if burstMode { camera.burst() } else { camera.capture() } } } } }
 }
 
 final class Horizon: ObservableObject {

@@ -1,6 +1,6 @@
 import AppKit
 let size = 1024
-let bitmap = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: size, pixelsHigh: size, bitsPerSample: 8, samplesPerPixel: 3, hasAlpha: false, colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0)!
+let bitmap = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: size, pixelsHigh: size, bitsPerSample: 8, samplesPerPixel: 3, hasAlpha: false, isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0)!
 NSGraphicsContext.saveGraphicsState()
 NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: bitmap)
 NSColor(calibratedRed: 0.055, green: 0.075, blue: 0.11, alpha: 1).setFill()
@@ -19,6 +19,6 @@ label.draw(at:NSPoint(x:(1024-bounds.width)/2,y:140),withAttributes:attrs)
 NSGraphicsContext.restoreGraphicsState()
 let folder = URL(fileURLWithPath:"Sources/Assets.xcassets/AppIcon.appiconset")
 try FileManager.default.createDirectory(at:folder,withIntermediateDirectories:true)
-try bitmap.representation(using:.png,properties:[:])!.write(to:folder.appendingPathComponent("Icon.png"))
+try bitmap.representation(using:NSBitmapImageRep.FileType.png,properties:[:])!.write(to:folder.appendingPathComponent("Icon.png"))
 try Data(#"{"images":[{"filename":"Icon.png","idiom":"universal","platform":"ios","size":"1024x1024"}],"info":{"author":"xcode","version":1}}"#.utf8).write(to:folder.appendingPathComponent("Contents.json"))
 try Data(#"{"info":{"author":"xcode","version":1}}"#.utf8).write(to:folder.deletingLastPathComponent().appendingPathComponent("Contents.json"))

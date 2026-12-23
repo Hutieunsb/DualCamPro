@@ -107,6 +107,13 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
     @Published var resolution = "1080p"
     @Published var fps = 30
     @Published var thumbnail: UIImage?
+    @Published private(set) var previewAspect: CGFloat = 3.0/4
+    private func refreshPreviewAspect(_ device: AVCaptureDevice) {
+        let d = CMVideoFormatDescriptionGetDimensions(device.activeFormat.formatDescription)
+        guard d.width > 0, d.height > 0 else { return }
+        let a = CGFloat(min(d.width,d.height)) / CGFloat(max(d.width,d.height))
+        DispatchQueue.main.async { self.previewAspect = a }
+    }
     func configureVideo(_ resolution: String, _ fps: Int) { queue.async {
         guard !self.movie.isRecording, let d = self.input?.device else { return }
         let width: Int32 = resolution == "4K" ? 3840 : (resolution == "720p" ? 1280 : 1920)
@@ -115,7 +122,7 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
             let size = CMVideoFormatDescriptionGetDimensions(f.formatDescription)
             return size.width == width && size.height == height && f.videoSupportedFrameRateRanges.contains { $0.minFrameRate <= Double(fps) && $0.maxFrameRate >= Double(fps) }
         }) else { self.report("Ống kính không hỗ trợ cấu hình này"); return }
-        do { self.session.beginConfiguration(); defer { self.session.commitConfiguration() }; try d.lockForConfiguration(); defer { d.unlockForConfiguration() }; d.activeFormat = format; d.activeVideoMinFrameDuration = CMTime(value: 1, timescale: Int32(fps)); d.activeVideoMaxFrameDuration = CMTime(value: 1, timescale: Int32(fps)); DispatchQueue.main.async { self.resolution = resolution; self.fps = fps } } catch { self.report(error.localizedDescription) }
+        do { self.session.beginConfiguration(); defer { self.session.commitConfiguration() }; try d.lockForConfiguration(); defer { d.unlockForConfiguration() }; d.activeFormat = format; self.refreshPreviewAspect(d); d.activeVideoMinFrameDuration = CMTime(value: 1, timescale: Int32(fps)); d.activeVideoMaxFrameDuration = CMTime(value: 1, timescale: Int32(fps)); DispatchQueue.main.async { self.resolution = resolution; self.fps = fps } } catch { self.report(error.localizedDescription) }
     } }
     func setExposure(_ value: Double) { queue.async { guard let d = self.input?.device else { return }; do { try d.lockForConfiguration(); let v = min(max(Float(value), d.minExposureTargetBias), d.maxExposureTargetBias); d.setExposureTargetBias(v, completionHandler: nil); d.unlockForConfiguration(); DispatchQueue.main.async { self.exposure = Double(v) } } catch { self.report(error.localizedDescription) } } }
     func toggleTorch() { queue.async { guard let d = self.input?.device, d.hasTorch, d.isTorchAvailable else { self.report("Không hỗ trợ đèn"); return }; do { try d.lockForConfiguration(); d.torchMode = d.torchMode == .on ? .off : .on; let on = d.torchMode == .on; d.unlockForConfiguration(); DispatchQueue.main.async { self.torch = on } } catch { self.report(error.localizedDescription) } } }
@@ -201,6 +208,7 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
         if let old { session.removeInput(old) }
         if session.canAddInput(next) { session.addInput(next); input = next } else { if let old, session.canAddInput(old) { session.addInput(old) }; session.commitConfiguration(); report("Không chuyển được camera"); return }
         session.commitConfiguration()
+        refreshPreviewAspect(device)
         do { try device.lockForConfiguration(); device.videoZoomFactor = 1; device.unlockForConfiguration() } catch { report(error.localizedDescription) }
         if value != 1.0 { rearLens = value }
         let maxZoom = Double(min(device.maxAvailableVideoZoomFactor, 8))
@@ -220,23 +228,26 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
     func setZoom(_ value:Double) { queue.async { self.applyZoom(value) } }
     private func applyZoom(_ value:Double) { guard let d = input?.device else { return }; do { try d.lockForConfiguration(); let z = min(max(CGFloat(value),1),min(d.maxAvailableVideoZoomFactor,8)); d.videoZoomFactor = z; d.unlockForConfiguration(); DispatchQueue.main.async { self.zoom = Double(z) } } catch { report(error.localizedDescription) } }
     func focus(_ point: CGPoint) { queue.async { guard let d = self.input?.device else { return }; do { try d.lockForConfiguration(); defer { d.unlockForConfiguration() }; DispatchQueue.main.async { self.locked = false }; if d.isFocusPointOfInterestSupported && d.isFocusModeSupported(.autoFocus) { d.focusPointOfInterest = point; d.focusMode = .autoFocus }; if d.isExposurePointOfInterestSupported && d.isExposureModeSupported(.continuousAutoExposure) { d.exposurePointOfInterest = point; d.exposureMode = .continuousAutoExposure } } catch { self.report(error.localizedDescription) } } }
-    func burst() {
+    func burst(ratio: String) {
         queue.async {
             guard self.wantsSession, self.session.isRunning, !self.session.isInterrupted else { return }
             let generation = self.burstGeneration
             for i in 0..<5 {
                 self.queue.asyncAfter(deadline: .now() + Double(i) * 0.65) {
-                    self.captureOnQueue(burst: generation)
+                    self.captureOnQueue(ratio: ratio, burst: generation)
                 }
             }
         }
     }
-    func capture() { queue.async { self.captureOnQueue() } }
-    private func captureOnQueue(burst: Int? = nil) {
+    func capture(ratio: String) { queue.async { self.captureOnQueue(ratio: ratio) } }
+    private func captureOnQueue(ratio: String, burst: Int? = nil) {
         guard wantsSession, session.isRunning, !session.isInterrupted,
               burst == nil || burst == burstGeneration,
               input != nil, photo.connection(with: .video)?.isActive == true else { return }
-        if self.collecting { guard !self.panoBusy, self.panoFrames.count < 12 else { return }; self.panoBusy = true }; let prefs = UserDefaults.standard; let heic = prefs.string(forKey: "format") == "HEIC"; let codec: AVVideoCodecType = heic && self.photo.availablePhotoCodecTypes.contains(.hevc) ? .hevc : .jpeg; let raw = prefs.string(forKey:"format") == "RAW" && !self.collecting && !self.movie.isRecording; let s: AVCapturePhotoSettings; if raw, let pixel = self.photo.availableRawPhotoPixelFormatTypes.first { s = AVCapturePhotoSettings(rawPixelFormatType:pixel) } else { if raw { self.report("RAW không hỗ trợ, lưu JPEG") }; s = AVCapturePhotoSettings(format:[AVVideoCodecKey:codec]) }; let q: AVCapturePhotoOutput.QualityPrioritization = prefs.string(forKey: "quality") == "Nhanh" ? .speed : .quality; s.photoQualityPrioritization = q.rawValue <= self.photo.maxPhotoQualityPrioritization.rawValue ? q : self.photo.maxPhotoQualityPrioritization; if let c = self.photo.connection(with:.video), c.isVideoOrientationSupported { c.videoOrientation = self.captureOrientation }; self.captureLock.lock(); self.captureInfo[s.uniqueID] = (self.captureOrientation,prefs.string(forKey:"ratio") ?? "4:3"); self.captureLock.unlock(); self.photo.capturePhoto(with: s, delegate: self)
+        if self.collecting { guard !self.panoBusy, self.panoFrames.count < 12 else { return }; self.panoBusy = true }
+        let prefs = UserDefaults.standard; let heic = prefs.string(forKey: "format") == "HEIC"; let codec: AVVideoCodecType = heic && self.photo.availablePhotoCodecTypes.contains(.hevc) ? .hevc : .jpeg; let raw = prefs.string(forKey:"format") == "RAW" && !self.collecting && !self.movie.isRecording; let s: AVCapturePhotoSettings; if raw, let pixel = self.photo.availableRawPhotoPixelFormatTypes.first { s = AVCapturePhotoSettings(rawPixelFormatType:pixel) } else { if raw { self.report("RAW không hỗ trợ, lưu JPEG") }; s = AVCapturePhotoSettings(format:[AVVideoCodecKey:codec]) }; let q: AVCapturePhotoOutput.QualityPrioritization = prefs.string(forKey: "quality") == "Nhanh" ? .speed : .quality; s.photoQualityPrioritization = q.rawValue <= self.photo.maxPhotoQualityPrioritization.rawValue ? q : self.photo.maxPhotoQualityPrioritization; if let c = self.photo.connection(with:.video), c.isVideoOrientationSupported { c.videoOrientation = self.captureOrientation }
+        self.captureLock.lock(); self.captureInfo[s.uniqueID] = (self.captureOrientation,ratio); self.captureLock.unlock()
+        self.photo.capturePhoto(with: s, delegate: self)
     }
     private let captureLock = NSLock()
     private var captureInfo: [Int64:(AVCaptureVideoOrientation,String)] = [:]
@@ -244,35 +255,52 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
     func orient(_ value: AVCaptureVideoOrientation) { queue.async { self.captureOrientation = value } }
     var playbackRate = 1.0
     func video() { queue.async { if self.movie.isRecording { self.movie.stopRecording(); if UserDefaults.standard.bool(forKey:"lockWBVideo"), let d = self.input?.device, d.isWhiteBalanceModeSupported(.continuousAutoWhiteBalance) { if (try? d.lockForConfiguration()) != nil { d.whiteBalanceMode = .continuousAutoWhiteBalance; d.unlockForConfiguration() } }; return }; guard self.wantsSession, self.session.isRunning, !self.session.isInterrupted, self.input != nil, self.movie.connection(with: .video)?.isActive == true else { return }; let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".mov"); if let connection = self.movie.connection(with:.video) { if connection.isVideoOrientationSupported { connection.videoOrientation = self.captureOrientation }; if connection.isVideoStabilizationSupported { connection.preferredVideoStabilizationMode = UserDefaults.standard.object(forKey:"stabilize") == nil || UserDefaults.standard.bool(forKey:"stabilize") ? .auto : .off }; let codec: AVVideoCodecType = UserDefaults.standard.string(forKey:"codec") == "H.264" ? .h264 : .hevc; if self.movie.availableVideoCodecTypes.contains(codec) { var settings:[String:Any] = [AVVideoCodecKey:codec]; let bitrate = UserDefaults.standard.integer(forKey:"videoBitrate"); if bitrate > 0 && self.movie.supportedOutputSettingsKeys(for:connection).contains(AVVideoCompressionPropertiesKey) { settings[AVVideoCompressionPropertiesKey] = [AVVideoAverageBitRateKey:bitrate*1_000_000] }; self.movie.setOutputSettings(settings,for:connection) } }; if UserDefaults.standard.bool(forKey:"lockWBVideo"), let d = self.input?.device, d.isWhiteBalanceModeSupported(.locked) { if (try? d.lockForConfiguration()) != nil { d.whiteBalanceMode = .locked; d.unlockForConfiguration() } }; self.movie.startRecording(to: url, recordingDelegate: self); DispatchQueue.main.async { self.recording = true } } }
-    func photoOutput(_ output: AVCapturePhotoOutput, didFinishProcessingPhoto p: AVCapturePhoto, error: Error?) { captureLock.lock(); let info = captureInfo.removeValue(forKey:p.resolvedSettings.uniqueID); captureLock.unlock(); guard let original = p.fileDataRepresentation(), error == nil else { queue.async { self.panoBusy = false }; report(error?.localizedDescription ?? "Lỗi ảnh"); return }; if collecting {
+    func photoOutput(_ output: AVCapturePhotoOutput, didFinishProcessingPhoto p: AVCapturePhoto, error: Error?) { captureLock.lock(); let info = captureInfo.removeValue(forKey:p.resolvedSettings.uniqueID); captureLock.unlock(); guard let original = p.fileDataRepresentation(), error == nil else { queue.async { self.panoBusy = false }; report(error?.localizedDescription ?? "Lỗi ảnh"); return }; guard let info else { report("Thiếu thông tin khung ảnh"); return }; if collecting {
         if let image = UIImage(data:original) { let scale = min(1,1600/max(image.size.width,image.size.height)); let size = CGSize(width:image.size.width*scale,height:image.size.height*scale); let fmt = UIGraphicsImageRendererFormat(); fmt.scale = 1; let normalized = UIGraphicsImageRenderer(size:size,format:fmt).image { _ in image.draw(in:CGRect(origin:.zero,size:size)) }; queue.async { self.panoFrames.append(normalized); self.panoBusy = false; let count = self.panoFrames.count; DispatchQueue.main.async { self.panoCount = count } } } else { queue.async { self.panoBusy = false } }; return
-        }; let data = p.isRawPhoto ? original : self.processPhoto(original, orientation:info?.0 ?? .portrait, ratio:info?.1 ?? "4:3"); DispatchQueue.main.async { self.thumbnail = UIImage(data: data) }; PHPhotoLibrary.requestAuthorization(for: .addOnly) { status in guard status == .authorized || status == .limited else { self.report("Cần quyền lưu ảnh"); return }; PHPhotoLibrary.shared().performChanges({ PHAssetCreationRequest.forAsset().addResource(with: .photo, data: data, options: nil) }) { ok, err in self.report(ok ? "Đã lưu ảnh" : (err?.localizedDescription ?? "Lỗi lưu ảnh")) } } }
-    func processPhoto(_ data: Data, orientation: AVCaptureVideoOrientation, ratio: String) -> Data {
+        }
+        let data: Data
+        if p.isRawPhoto {
+            data = original
+        } else if let processed = processPhoto(original, orientation: info.0, ratio: info.1) {
+            data = processed
+        } else {
+            report("Không thể xuất đúng tỷ lệ, chưa lưu ảnh")
+            return
+        }
+        DispatchQueue.main.async { self.thumbnail = UIImage(data: data) }; PHPhotoLibrary.requestAuthorization(for: .addOnly) { status in guard status == .authorized || status == .limited else { self.report("Cần quyền lưu ảnh"); return }; PHPhotoLibrary.shared().performChanges({ PHAssetCreationRequest.forAsset().addResource(with: .photo, data: data, options: nil) }) { ok, err in self.report(ok ? "Đã lưu ảnh" : (err?.localizedDescription ?? "Lỗi lưu ảnh")) } } }
+    func processPhoto(_ data: Data, orientation: AVCaptureVideoOrientation, ratio: String) -> Data? {
         let prefs = UserDefaults.standard
         let limit = prefs.integer(forKey: "pixels")
         let effect = prefs.string(forKey:"effect") ?? "Gốc"
         let stamp = prefs.bool(forKey:"stamp")
         let enhance = prefs.bool(forKey:"enhance")
-        guard var image = UIImage(data: data) else { return data }
+        guard var image = UIImage(data: data) else { return nil }
         let normalizedFormat = UIGraphicsImageRendererFormat(); normalizedFormat.scale = 1
         let originalSize = CGSize(width:image.size.width*image.scale,height:image.size.height*image.scale)
         image = UIGraphicsImageRenderer(size:originalSize,format:normalizedFormat).image { _ in image.draw(in:CGRect(origin:.zero,size:originalSize)) }
         if let input = CIImage(image:image) { var result = input; if enhance { result = result.applyingFilter("CIHighlightShadowAdjust",parameters:["inputShadowAmount":0.55,"inputHighlightAmount":0.8]) }; let name = effect == "Film" ? "CIPhotoEffectInstant" : effect == "B&W" ? "CIPhotoEffectMono" : effect == "Vintage" ? "CIPhotoEffectTransfer" : effect == "Cinematic" ? "CIPhotoEffectProcess" : ""; if !name.isEmpty { result = result.applyingFilter(name) }; if let cg = CIContext().createCGImage(result,from:result.extent) { image = UIImage(cgImage:cg) } }
         let size = CGSize(width: image.size.width * image.scale, height: image.size.height * image.scale)
         let landscape = orientation == .landscapeLeft || orientation == .landscapeRight
-        let portraitAspect = photoAspect(ratio)
-        let aspect: CGFloat = landscape ? 1/portraitAspect : portraitAspect
-        let w = min(size.width, size.height * aspect), h = w / aspect
-        let scale = limit > 0 ? min(1, CGFloat(limit)/max(w,h)) : 1
-        let target = CGSize(width: max(1,floor(w*scale)), height: max(1,floor(h*scale)))
+        // Use integer multiples of the selected aspect, even after resizing.
+        let unit = photoUnits(ratio, landscape: landscape)
+        guard let target = photoTarget(size, unit: unit, limit: limit) else { return nil }
+        let scale = max(target.width / size.width, target.height / size.height)
+        let drawRect = CGRect(x: (target.width - size.width * scale)/2,
+                              y: (target.height - size.height * scale)/2,
+                              width: size.width * scale, height: size.height * scale)
         let format = UIGraphicsImageRendererFormat(); format.scale = 1; format.opaque = true
-        let rendered = UIGraphicsImageRenderer(size: target, format: format).image { _ in image.draw(in: CGRect(x: (w-size.width)*scale/2, y: (h-size.height)*scale/2, width: size.width*scale, height: size.height*scale)); if stamp { let label = DateFormatter.localizedString(from:Date(),dateStyle:.short,timeStyle:.short) as NSString; let attrs:[NSAttributedString.Key:Any] = [.font:UIFont.monospacedDigitSystemFont(ofSize:max(12,target.width*0.025),weight:.semibold),.foregroundColor:UIColor.white,.backgroundColor:UIColor.black.withAlphaComponent(0.6)]; let bounds = label.size(withAttributes:attrs); label.draw(at:CGPoint(x:max(0,target.width-bounds.width-12),y:max(0,target.height-bounds.height-12)),withAttributes:attrs) } }
-        guard let cg = rendered.cgImage else { return data }
+        let rendered = UIGraphicsImageRenderer(size: target, format: format).image { _ in
+            image.draw(in: drawRect)
+            if stamp { let label = DateFormatter.localizedString(from:Date(),dateStyle:.short,timeStyle:.short) as NSString; let attrs:[NSAttributedString.Key:Any] = [.font:UIFont.monospacedDigitSystemFont(ofSize:max(12,target.width*0.025),weight:.semibold),.foregroundColor:UIColor.white,.backgroundColor:UIColor.black.withAlphaComponent(0.6)]; let bounds = label.size(withAttributes:attrs); label.draw(at:CGPoint(x:max(0,target.width-bounds.width-12),y:max(0,target.height-bounds.height-12)),withAttributes:attrs) } }
+        guard let cg = rendered.cgImage else { return nil }
         let output = NSMutableData()
         let type = prefs.string(forKey: "format") == "HEIC" ? UTType.heic.identifier : UTType.jpeg.identifier
-        guard let dest = CGImageDestinationCreateWithData(output as CFMutableData, type as CFString, 1, nil) else { return data }
+        guard let dest = CGImageDestinationCreateWithData(output as CFMutableData, type as CFString, 1, nil) else {
+            return rendered.jpegData(compressionQuality: 0.95)
+        }
         CGImageDestinationAddImage(dest, cg, [kCGImageDestinationLossyCompressionQuality: 0.95] as CFDictionary)
-        return CGImageDestinationFinalize(dest) ? output as Data : data
+        if CGImageDestinationFinalize(dest) { return output as Data }
+        return rendered.jpegData(compressionQuality: 0.95)
     }
     func fileOutput(_ output: AVCaptureFileOutput, didFinishRecordingTo url: URL, from connections: [AVCaptureConnection], error: Error?) {
         DispatchQueue.main.async { self.recording = false }
@@ -389,15 +417,16 @@ struct CameraView: View {
         PhotosPicker(selection:$galleryItem,matching:.any(of:[.images,.videos])) { Label("Chọn ảnh hoặc video trong thư viện",systemImage:"photo.on.rectangle") }.padding()
         if galleryLoading { ProgressView() }
         if let url = galleryVideo { VideoPlayer(player:AVPlayer(url:url)) }
-        else if let img = galleryImage ?? camera.thumbnail { Image(uiImage:img).resizable().scaledToFit() }
+        else if let img = galleryImage ?? camera.thumbnail { Image(uiImage:img).resizable().scaledToFit()
+            Text("\(Int(img.size.width * img.scale)) × \(Int(img.size.height * img.scale)) px").font(.caption).foregroundStyle(.secondary) }
         else { ContentUnavailableView("Thư viện ảnh",systemImage:"photo.on.rectangle") }
         Text(galleryError).font(.caption)
     }.navigationTitle("Ảnh & Video").toolbar { ToolbarItem(placement:.confirmationAction) { Button("Xong") { showPhoto = false } } }
     .onChange(of:galleryItem) { _, item in
         guard let item else { return }; galleryLoading = true; galleryError = ""; galleryVideo = nil; galleryImage = nil
         Task { defer { galleryLoading = false }; do {
-            if item.supportedContentTypes.contains(where:{$0.conforms(to:.movie)}) { if let movie = try await item.loadTransferable(type:GalleryMovie.self) { galleryVideo = movie.url } }
-            else if let data = try await item.loadTransferable(type:Data.self) { galleryImage = UIImage(data:data) }
+            if item.supportedContentTypes.contains(where:{$0.conforms(to:.movie)}) { if let movie = try await item.loadTransferable(type:GalleryMovie.self) { if galleryItem == item { galleryVideo = movie.url } } }
+            else if let data = try await item.loadTransferable(type:Data.self) { if galleryItem == item { galleryImage = UIImage(data:data) } }
         } catch { galleryError = error.localizedDescription } }
     } } }
     var proView: some View { NavigationStack { Form {
@@ -425,9 +454,9 @@ struct CameraView: View {
     let clock = Timer.publish(every: 1, on: .main, in: .common).autoconnect()
     func shutter() {
         if !camera.recording { camera.orient(horizon.deviceOrientation) }
-        if pano { if !camera.panoActive { camera.beginPano() } else { camera.capture() }; return }; if video { camera.playbackRate = slow ? 0.25 : lapse ? Double(lapseRate) : 1; camera.video(); return }
+        if pano { if !camera.panoActive { camera.beginPano() } else { camera.capture(ratio: "4:3") }; return }; if video { camera.playbackRate = slow ? 0.25 : lapse ? Double(lapseRate) : 1; camera.video(); return }
         guard countdown == 0 else { return }
-        if timer == 0 { if burstMode { camera.burst() } else { camera.capture() }; return }
+        if timer == 0 { if burstMode { camera.burst(ratio: ratio) } else { camera.capture(ratio: ratio) }; return }
         countdown = timer
     }
     var settingsView: some View { NavigationStack { Form {
@@ -435,6 +464,7 @@ struct CameraView: View {
             Picker("Tỷ lệ", selection: $ratio) { ForEach(["4:3","16:9","1:1","3:2","5:4","21:9"], id: \.self) { Text(ratioLabel($0,landscape:landscape)).tag($0) } }
             Picker("Kích thước cạnh dài", selection: $pixels) { Text("Gốc").tag(0); Text("2048 px").tag(2048); Text("1080 px").tag(1080) }
             Picker("Định dạng", selection: $format) { Text("JPEG").tag("JPEG"); Text("HEIC").tag("HEIC"); Text("RAW/DNG").tag("RAW") }
+            if format == "RAW" { Text("RAW/DNG giữ toàn bộ cảm biến. Chọn JPEG hoặc HEIC để lưu theo khung ngắm.").font(.caption) }
             Picker("Ưu tiên chụp", selection: $quality) { Text("Chất lượng cao").tag("Cao"); Text("Nhanh").tag("Nhanh") }
             Toggle("Chụp liên tiếp 5 ảnh",isOn:$burstMode)
             Toggle("Tăng chi tiết sáng tối (ảnh đơn)",isOn:$enhance)
@@ -480,7 +510,7 @@ struct CameraView: View {
         let w = min(g.size.width,g.size.height*frameAspect)
         let h = w/frameAspect
         let rect = CGRect(x:(g.size.width-w)/2,y:(g.size.height-h)/2,width:w,height:h)
-        let sensorAspect: CGFloat = video ? 9.0/16 : 3.0/4
+        let sensorAspect = camera.previewAspect
         let previewWidth = max(w,h*sensorAspect)
         let previewHeight = previewWidth/sensorAspect
         ZStack {
@@ -521,13 +551,15 @@ struct CameraView: View {
             Button { pano = true; video = false; slow = false; lapse = false } label: { Text("PANO").rotationEffect(controlAngle) }.foregroundStyle(pano ? .yellow : .white)
             Button { pro = true } label: { Text("PRO").rotationEffect(controlAngle) }
         }.padding(.horizontal) }.font(.caption.bold()).disabled(camera.recording || camera.panoActive)
-        if video && camera.recording { Button { camera.capture() } label: { Label("Chụp ảnh",systemImage:"camera").rotationEffect(controlAngle) }.font(.caption) }
+        if video && camera.recording { Button { camera.capture(ratio: "16:9") } label: { Label("Chụp ảnh",systemImage:"camera").rotationEffect(controlAngle) }.font(.caption) }
         if pano { HStack { Text(camera.panoActive ? "Ảnh: \(camera.panoCount) / 12" : "Bấm chụp để bắt đầu"); if camera.panoActive { Button("Ghép & lưu") { camera.finishPano() } } }.font(.caption) }
-        HStack { Button { showPhoto = true } label: { if let image = camera.thumbnail { Image(uiImage:image).resizable().scaledToFill().frame(width:44,height:44).clipped().cornerRadius(8).rotationEffect(controlAngle) } else { Image(systemName:"photo.on.rectangle").rotationEffect(controlAngle).frame(width:44,height:44) } }.accessibilityLabel("Xem ảnh nhanh"); Spacer()
+        HStack { Button { galleryItem = nil; galleryImage = nil; galleryVideo = nil; galleryError = ""; showPhoto = true } label: { if let image = camera.thumbnail { Image(uiImage:image).resizable().scaledToFill().frame(width:44,height:44).clipped().cornerRadius(8).rotationEffect(controlAngle) } else { Image(systemName:"photo.on.rectangle").rotationEffect(controlAngle).frame(width:44,height:44) } }.accessibilityLabel("Xem ảnh nhanh"); Spacer()
         Button { shutter() } label: { ZStack { Circle().stroke(.white,lineWidth:3).frame(width:76,height:76); if camera.recording { RoundedRectangle(cornerRadius:5).fill(.red).frame(width:32,height:32) } else { Circle().fill(video ? .red : .white).frame(width:64,height:64) } } }.disabled(!camera.ready || countdown > 0)
         Spacer(); Button { camera.flip(); base = 1; if video { camera.configureVideo(resolution, fps) } } label: { Image(systemName:"arrow.triangle.2.circlepath.camera").rotationEffect(controlAngle).font(.system(size:23)).frame(width:44,height:44).background(.gray.opacity(0.25), in: Circle()) }.disabled(camera.recording || countdown > 0 || camera.panoActive).accessibilityLabel("Chuyển camera trước hoặc sau") }.padding(.horizontal,24)
         Text(camera.message).rotationEffect(controlAngle).font(.caption).frame(height:28)
-    }.padding(.vertical,6) }.foregroundStyle(.white).preferredColorScheme(.dark).onChange(of: scenePhase, initial: true) { _, phase in
+    }.padding(.vertical,6) }.foregroundStyle(.white).preferredColorScheme(.dark).onChange(of: camera.recording && scenePhase == .active, initial: true) { _, keepAwake in
+        UIApplication.shared.isIdleTimerDisabled = keepAwake
+    }.onChange(of: scenePhase, initial: true) { _, phase in
         if phase == .active { camera.setForeground(true) }
         else if phase == .background { countdown = 0; camera.setForeground(false) }
     }.onReceive(NotificationCenter.default.publisher(for: AVCaptureSession.interruptionEndedNotification, object: camera.session).receive(on: DispatchQueue.main)) { _ in
@@ -536,7 +568,7 @@ struct CameraView: View {
         if let error = note.userInfo?[AVCaptureSessionErrorKey] as? AVError, error.code == .mediaServicesWereReset {
             camera.recoverSession(checkPreview: true)
         }
-    }.sheet(isPresented:$settings) { settingsView }.sheet(isPresented:$showPhoto) { gallery }.sheet(isPresented:$pro) { proView }.onAppear { horizon.start(); UIDevice.current.beginGeneratingDeviceOrientationNotifications() }.onDisappear { horizon.stop(); UIDevice.current.endGeneratingDeviceOrientationNotifications() }.onReceive(horizon.$deviceOrientation.removeDuplicates()) { value in orientation = value; if !camera.recording { camera.orient(value) } }.onReceive(clock) { _ in if camera.recording { elapsed += 1 } else { elapsed = 0 }; if countdown > 0 { countdown -= 1; if countdown == 0 { camera.orient(horizon.deviceOrientation); if burstMode { camera.burst() } else { camera.capture() } } } } }
+    }.sheet(isPresented:$settings) { settingsView }.sheet(isPresented:$showPhoto) { gallery }.sheet(isPresented:$pro) { proView }.onAppear { horizon.start(); UIDevice.current.beginGeneratingDeviceOrientationNotifications() }.onDisappear { UIApplication.shared.isIdleTimerDisabled = false; horizon.stop(); UIDevice.current.endGeneratingDeviceOrientationNotifications() }.onReceive(horizon.$deviceOrientation.removeDuplicates()) { value in orientation = value; if !camera.recording { camera.orient(value) } }.onReceive(clock) { _ in if camera.recording { elapsed += 1 } else { elapsed = 0 }; if countdown > 0 { countdown -= 1; if countdown == 0 { camera.orient(horizon.deviceOrientation); if burstMode { camera.burst(ratio: ratio) } else { camera.capture(ratio: ratio) } } } } }
 }
 
 final class Horizon: ObservableObject {
@@ -557,5 +589,29 @@ struct GalleryMovie: Transferable {
     }
 }
 
-private func photoAspect(_ ratio:String) -> CGFloat { switch ratio { case "16:9": return 9.0/16; case "1:1": return 1; case "3:2": return 2.0/3; case "5:4": return 4.0/5; case "21:9": return 9.0/21; default: return 3.0/4 } }
+private func photoUnits(_ ratio: String, landscape: Bool) -> CGSize {
+    let portrait: CGSize
+    switch ratio {
+    case "16:9": portrait = CGSize(width: 9, height: 16)
+    case "1:1": portrait = CGSize(width: 1, height: 1)
+    case "3:2": portrait = CGSize(width: 2, height: 3)
+    case "5:4": portrait = CGSize(width: 4, height: 5)
+    case "21:9": portrait = CGSize(width: 3, height: 7)
+    default: portrait = CGSize(width: 3, height: 4)
+    }
+    return landscape ? CGSize(width: portrait.height, height: portrait.width) : portrait
+}
+
+private func photoAspect(_ ratio: String) -> CGFloat {
+    let unit = photoUnits(ratio, landscape: false)
+    return unit.width / unit.height
+}
+
+private func photoTarget(_ size: CGSize, unit: CGSize, limit: Int) -> CGSize? {
+    let available = min(size.width / unit.width, size.height / unit.height)
+    let cap = limit > 0 ? CGFloat(limit) / max(unit.width, unit.height) : available
+    let multiple = floor(min(available, cap))
+    guard multiple >= 1 else { return nil }
+    return CGSize(width: unit.width * multiple, height: unit.height * multiple)
+}
 private func ratioLabel(_ ratio:String,landscape:Bool) -> String { landscape ? ratio : ratio.split(separator:":").reversed().joined(separator:":") }
